@@ -16,7 +16,7 @@ const (
 	cacheQuotaMiss
 )
 
-const userQuotaReserveScript = `
+const userQuotaReserveScript = walletCacheRunGuard + `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
@@ -29,7 +29,7 @@ end
 redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
 return 1`
 
-const userQuotaDeltaScript = `
+const userQuotaDeltaScript = walletCacheRunGuard + `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
@@ -81,13 +81,13 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, error) {
 	result, err := common.RDB.Eval(context.Background(), userQuotaReserveScript,
 		[]string{getUserCacheKey(userID)}, amount, userID, userCacheSchemaVersion).Int()
-	return quotaResultFromLua(result, err)
+	return quotaResultFromLua(result, walletCacheValidationError(err))
 }
 
 func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error) {
 	result, err := common.RDB.Eval(context.Background(), userQuotaDeltaScript,
 		[]string{getUserCacheKey(userID)}, delta, userID, userCacheSchemaVersion).Int()
-	return quotaResultFromLua(result, err)
+	return quotaResultFromLua(result, walletCacheValidationError(err))
 }
 
 func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResult, error) {
@@ -160,7 +160,7 @@ func reserveTokenQuotaDB(id int, quota int) (bool, error) {
 
 // TryReserveUserQuota atomically checks and deducts a user's wallet quota.
 // 缓存命中时以缓存余额为准（避免批量模式下过期的数据库余额放大并发超扣）；
-// Redis 异常或水合失败时降级为数据库条件更新，保证服务可用。
+// Redis 传输异常或普通水合失败时降级为数据库条件更新；无法验证的余额必须拒绝预扣。
 func TryReserveUserQuota(id int, quota int) (bool, error) {
 	if quota < 0 {
 		return false, errors.New("quota cannot be negative")
@@ -174,9 +174,14 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 
 	result, err := cacheTryReserveUserQuota(id, int64(quota))
 	if err == nil && result == cacheQuotaMiss {
-		if _, hydrateErr := GetUserCache(id); hydrateErr == nil {
+		if _, err = GetUserCache(id); err == nil {
 			result, err = cacheTryReserveUserQuota(id, int64(quota))
 		}
+	}
+	// A restored balance or failed server-side validation is not a cache miss.
+	// Never bypass those failures through SQL, including during cold hydration.
+	if errors.Is(err, ErrWalletCacheRecoveryRequired) || errors.Is(err, ErrWalletCacheValidationUnavailable) {
+		return false, err
 	}
 	if err != nil || result == cacheQuotaMiss {
 		if err != nil {

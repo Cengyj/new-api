@@ -264,28 +264,38 @@ func TestEnsureEmailAvailableRejectsExistingEmailCaseInsensitive(t *testing.T) {
 }
 
 func TestInsertRejectsDuplicateEmailWithoutUniqueIndex(t *testing.T) {
-	setupUserUpdateTestState(t)
+	for _, tc := range []struct {
+		storedEmail string
+		inputEmail  string
+	}{
+		{storedEmail: "taken@example.com", inputEmail: "TAKEN@example.com"},
+		{storedEmail: "Éve@example.com", inputEmail: "éve@example.com"},
+	} {
+		t.Run(tc.storedEmail, func(t *testing.T) {
+			setupUserUpdateTestState(t)
 
-	require.NoError(t, DB.Create(&User{
-		Username: "existing",
-		Password: "old-password",
-		Email:    "taken@example.com",
-		Status:   common.UserStatusEnabled,
-	}).Error)
+			require.NoError(t, DB.Create(&User{
+				Username: "existing",
+				Password: "old-password",
+				Email:    tc.storedEmail,
+				Status:   common.UserStatusEnabled,
+			}).Error)
 
-	user := &User{
-		Username: "oauth-user",
-		Email:    "TAKEN@example.com",
-		Role:     common.RoleCommonUser,
-		Status:   common.UserStatusEnabled,
+			user := &User{
+				Username: "oauth-user",
+				Email:    tc.inputEmail,
+				Role:     common.RoleCommonUser,
+				Status:   common.UserStatusEnabled,
+			}
+
+			err := user.Insert(0)
+			require.ErrorIs(t, err, ErrEmailAlreadyTaken)
+
+			var count int64
+			require.NoError(t, DB.Model(&User{}).Where("username = ?", "oauth-user").Count(&count).Error)
+			assert.Zero(t, count)
+		})
 	}
-
-	err := user.Insert(0)
-	require.ErrorIs(t, err, ErrEmailAlreadyTaken)
-
-	var count int64
-	require.NoError(t, DB.Model(&User{}).Where("username = ?", "oauth-user").Count(&count).Error)
-	assert.Zero(t, count)
 }
 
 func TestInsertKeepsBlankPasswordForPasswordlessUser(t *testing.T) {
@@ -371,24 +381,32 @@ func TestValidateAndFillRejectsPasswordlessUser(t *testing.T) {
 }
 
 func TestExactAccountEmailLookup(t *testing.T) {
-	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+	for _, dialect := range []string{"sqlite", "mysql", "mysql_bin", "postgres", "postgres_c"} {
 		t.Run(dialect, func(t *testing.T) {
 			var driver gorm.Dialector = sqlite.Open(":memory:")
 			emailType := "varchar(80)"
 			switch dialect {
-			case "mysql":
+			case "mysql", "mysql_bin":
 				dsn := os.Getenv("TEST_MYSQL_DSN")
 				if dsn == "" {
 					t.Skip("TEST_MYSQL_DSN is not configured")
 				}
 				driver = mysql.Open(dsn)
-				emailType += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-			case "postgres":
+				emailType += " CHARACTER SET utf8mb4 COLLATE "
+				if dialect == "mysql_bin" {
+					emailType += "utf8mb4_bin"
+				} else {
+					emailType += "utf8mb4_unicode_ci"
+				}
+			case "postgres", "postgres_c":
 				dsn := os.Getenv("TEST_POSTGRES_DSN")
 				if dsn == "" {
 					t.Skip("TEST_POSTGRES_DSN is not configured")
 				}
 				driver = postgres.Open(dsn)
+				if dialect == "postgres_c" {
+					emailType += ` COLLATE "C"`
+				}
 			}
 			db, err := gorm.Open(driver, &gorm.Config{})
 			require.NoError(t, err)
@@ -396,8 +414,14 @@ func TestExactAccountEmailLookup(t *testing.T) {
 			require.NoError(t, err)
 			sqlDB.SetMaxOpenConns(1) // Keep the temporary users table on one connection.
 			previous := DB
+			previousType := common.MainDatabaseType()
 			DB = db
-			t.Cleanup(func() { DB = previous; assert.NoError(t, sqlDB.Close()) })
+			common.SetMainDatabaseType(common.DatabaseType(driver.Name()))
+			t.Cleanup(func() {
+				DB = previous
+				common.SetMainDatabaseType(previousType)
+				assert.NoError(t, sqlDB.Close())
+			})
 			require.NoError(t, db.Exec("CREATE TEMPORARY TABLE users (id integer primary key, username varchar(20), email "+emailType+", password varchar(256), status integer, deleted_at timestamp null)").Error)
 			password := "test-lookup-password"
 			hash, err := common.HashAccountPassword(password)
@@ -421,6 +445,64 @@ func TestExactAccountEmailLookup(t *testing.T) {
 			require.ErrorIs(t, lookup.FillUserByEmail(), ErrEmailAmbiguous)
 			login := User{Username: address, Password: password}
 			require.ErrorIs(t, login.ValidateAndFill(), ErrInvalidCredentials)
+
+			// Legacy rows can predate email normalization. Their stored Unicode
+			// case must still identify the same exact account on every database.
+			legacyEmails := []string{"Éve@example.test", "user@ÉXAMPLE.test", "İris@example.test", "Kate@example.test", "ẞam@example.test", "Σigma@example.test", "𐐀lex@example.test", "ẞ.o+tag@example.test"}
+			if !strings.HasPrefix(dialect, "mysql") {
+				legacyEmails = append(legacyEmails, "\t\u00a0Éve@example.test\u2003\n")
+			}
+			for _, legacyEmail := range legacyEmails {
+				t.Run(legacyEmail, func(t *testing.T) {
+					require.NoError(t, db.Exec("DELETE FROM users").Error)
+					require.NoError(t, db.Exec("INSERT INTO users (id, username, email, password, status) VALUES (1, ?, ?, ?, ?)", "legacy-member", legacyEmail, hash, common.UserStatusEnabled).Error)
+					for _, identifier := range []string{legacyEmail, NormalizeEmail(legacyEmail)} {
+						count, err := CountUsersByEmail(identifier)
+						require.NoError(t, err)
+						assert.EqualValues(t, 1, count)
+						assert.ErrorIs(t, EnsureEmailAvailable(identifier, 0), ErrEmailAlreadyTaken)
+						require.NoError(t, EnsureEmailAvailable(identifier, 1))
+						login := User{Username: identifier, Password: password}
+						require.NoError(t, login.ValidateAndFill())
+						assert.Equal(t, 1, login.Id)
+					}
+					require.NoError(t, db.Exec("INSERT INTO users (id, username, email, password, status) VALUES (2, ?, ?, ?, ?)", "duplicate-member", NormalizeEmail(legacyEmail), hash, common.UserStatusEnabled).Error)
+					for _, identifier := range []string{legacyEmail, NormalizeEmail(legacyEmail)} {
+						_, err := GetUniqueUserByEmail(identifier)
+						assert.ErrorIs(t, err, ErrEmailAmbiguous)
+						login := User{Username: identifier, Password: password}
+						assert.ErrorIs(t, login.ValidateAndFill(), ErrInvalidCredentials)
+					}
+					login := User{Username: "legacy-member", Password: password}
+					require.NoError(t, login.ValidateAndFill(), "duplicate email must not block the exact username")
+					assert.Equal(t, 1, login.Id)
+					require.NoError(t, db.Exec("DELETE FROM users WHERE id = 2").Error)
+					require.NoError(t, db.Model(&User{}).Where("id = ?", 1).Update("deleted_at", time.Now()).Error)
+					count, err := CountUsersByEmail(NormalizeEmail(legacyEmail))
+					require.NoError(t, err)
+					assert.EqualValues(t, 1, count, "deleted accounts must continue reserving their email")
+					assert.ErrorIs(t, EnsureEmailAvailable(NormalizeEmail(legacyEmail), 0), ErrEmailAlreadyTaken)
+					_, err = GetUniqueUserByEmail(legacyEmail)
+					assert.ErrorIs(t, err, ErrEmailNotFound, "deleted accounts must not be eligible for email login")
+				})
+			}
+			for _, pair := range []struct {
+				storedEmail          string
+				queryEmail           string
+				availabilityDistinct bool
+			}{
+				{storedEmail: "Σigma@example.test", queryEmail: "ςigma@example.test"},
+				{storedEmail: "éve@example.test", queryEmail: "e\u0301ve@example.test"},
+				{storedEmail: "ẞXootag@example.test", queryEmail: "ß.o+tag@example.test", availabilityDistinct: true},
+			} {
+				require.NoError(t, db.Exec("DELETE FROM users").Error)
+				require.NoError(t, db.Exec("INSERT INTO users (id, email) VALUES (1, ?)", pair.storedEmail).Error)
+				_, err := GetUniqueUserByEmail(pair.queryEmail)
+				assert.ErrorIs(t, err, ErrEmailNotFound, "case folding and Unicode composition must not merge different normalized addresses")
+				if pair.availabilityDistinct || !strings.HasPrefix(dialect, "mysql") {
+					assert.NoError(t, EnsureEmailAvailable(pair.queryEmail, 0))
+				}
+			}
 		})
 	}
 }

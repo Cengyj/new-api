@@ -2,17 +2,21 @@ package model
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	sqlitedriver "github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -320,11 +324,94 @@ func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
+var emailWhitespaceCharacters string
+
+func init() {
+	var whitespace strings.Builder
+	for _, span := range unicode.White_Space.R16 {
+		for r := rune(span.Lo); r <= rune(span.Hi); r += rune(span.Stride) {
+			whitespace.WriteRune(r)
+		}
+	}
+	for _, span := range unicode.White_Space.R32 {
+		for r := rune(span.Lo); r <= rune(span.Hi); r += rune(span.Stride) {
+			whitespace.WriteRune(r)
+		}
+	}
+	emailWhitespaceCharacters = whitespace.String()
+
+	// SQLite's built-in LOWER only folds ASCII. Register before any connection
+	// opens so legacy Unicode mailbox spellings follow the same identity rule
+	// as newly normalized addresses, without loading every user into Go.
+	err := sqlitedriver.RegisterDeterministicScalarFunction("newapi_normalize_email", 1,
+		func(_ *sqlitedriver.FunctionContext, args []driver.Value) (driver.Value, error) {
+			email, ok := args[0].(string)
+			if !ok {
+				return nil, nil
+			}
+			return NormalizeEmail(email), nil
+		})
+	if err != nil {
+		panic(fmt.Sprintf("register SQLite email normalization: %v", err))
+	}
+}
+
 func emailQuery(tx *gorm.DB, email string) *gorm.DB {
 	if tx == nil {
 		tx = DB
 	}
-	return tx.Unscoped().Model(&User{}).Where("LOWER(email) = ?", NormalizeEmail(email))
+	email = NormalizeEmail(email)
+	query := tx.Model(&User{})
+	switch common.MainDatabaseType() {
+	case common.DatabaseTypeSQLite:
+		return query.Where("newapi_normalize_email(email) = ?", email)
+	case common.DatabaseTypePostgreSQL, common.DatabaseTypeMySQL:
+		// Database LOWER can miss Unicode mappings supported by Go. Collect
+		// every character that can lower into this query; other characters
+		// cannot produce a match. SimpleFold misses İ -> i and merges distinct
+		// normalized addresses such as σ and ς.
+		variants := make(map[rune][]rune)
+		for _, r := range email {
+			variants[r] = nil
+		}
+		var from, to strings.Builder
+		for _, span := range unicode.CaseRanges {
+			for r := rune(span.Lo); r <= rune(span.Hi); r++ {
+				lower := unicode.ToLower(r)
+				if _, needed := variants[lower]; lower != r && needed {
+					variants[lower] = append(variants[lower], r)
+					from.WriteRune(r)
+					to.WriteRune(lower)
+				}
+			}
+		}
+		if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+			return query.Where(`TRANSLATE(BTRIM(email, ?), ?, ?) COLLATE "C" = ?`, emailWhitespaceCharacters, from.String(), to.String(), email)
+		}
+		// MySQL 5.7 has no TRANSLATE. Whole-rune alternatives work with both
+		// its byte-based regex engine and MySQL 8's Unicode engine. Character
+		// classes would split UTF-8 bytes on 5.7. Keep the original LOWER arm
+		// so availability checks retain their conservative collation policy.
+		var pattern strings.Builder
+		pattern.WriteByte('^')
+		for _, r := range email {
+			if len(variants[r]) == 0 {
+				pattern.WriteString(regexp.QuoteMeta(string(r)))
+				continue
+			}
+			pattern.WriteByte('(')
+			pattern.WriteString(regexp.QuoteMeta(string(r)))
+			for _, variant := range variants[r] {
+				pattern.WriteByte('|')
+				pattern.WriteString(regexp.QuoteMeta(string(variant)))
+			}
+			pattern.WriteByte(')')
+		}
+		pattern.WriteByte('$')
+		return query.Where(`LOWER(email) = ? OR CONVERT(email USING utf8mb4) COLLATE utf8mb4_bin REGEXP ?`, email, pattern.String())
+	default:
+		return query.Where("LOWER(email) = ?", email)
+	}
 }
 
 func CountUsersByEmail(email string) (int64, error) {
@@ -333,7 +420,7 @@ func CountUsersByEmail(email string) (int64, error) {
 		return 0, nil
 	}
 	var count int64
-	err := emailQuery(DB, email).Count(&count).Error
+	err := emailQuery(DB.Unscoped(), email).Count(&count).Error
 	return count, err
 }
 
@@ -342,7 +429,7 @@ func IsEmailAvailable(email string, excludeUserID int) (bool, error) {
 	if email == "" {
 		return true, nil
 	}
-	query := emailQuery(DB, email)
+	query := emailQuery(DB.Unscoped(), email)
 	if excludeUserID > 0 {
 		query = query.Where("id <> ?", excludeUserID)
 	}
@@ -642,7 +729,7 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 	if email == "" {
 		return nil
 	}
-	query := emailQuery(tx, email)
+	query := emailQuery(tx.Unscoped(), email)
 	if excludeUserID > 0 {
 		query = query.Where("id <> ?", excludeUserID)
 	}
@@ -1144,8 +1231,15 @@ func GetUniqueUserByEmail(email string) (*User, error) {
 	if email == "" {
 		return nil, ErrEmailNotFound
 	}
+	query := emailQuery(DB, email)
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		// The SQL function uses NormalizeEmail too, so two rows already prove
+		// ambiguity. MySQL must retain every collation-equivalent row for the
+		// exact Go comparison below.
+		query = query.Limit(2)
+	}
 	var candidates []User
-	if err := DB.Where("LOWER(email) = ?", email).Find(&candidates).Error; err != nil {
+	if err := query.Find(&candidates).Error; err != nil {
 		return nil, err
 	}
 	// Compare normalized emails in Go so accent-insensitive database collations

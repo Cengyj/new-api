@@ -163,3 +163,63 @@ func TestBuildModelSquareOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestModelSquareOrderKeepsConfigurationSnapshotDuringQuery(t *testing.T) {
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			db := useModelSquareOrderDatabase(t, dialect)
+			common.DataExportEnabled = true
+			now := time.Now().Unix()
+			require.NoError(t, db.Create(&[]model.QuotaData{
+				{ModelName: "alpha", CreatedAt: now - 3600, Count: 1, TokenUsed: 900},
+				{ModelName: "beta", CreatedAt: now - 3600, Count: 10, TokenUsed: 100},
+				{ModelName: "gamma", CreatedAt: now - 10*86400, Count: 99, TokenUsed: 20},
+			}).Error)
+			pricing := []model.Pricing{{ModelName: "alpha"}, {ModelName: "beta"}, {ModelName: "gamma"}}
+			for _, tc := range []struct {
+				name                  string
+				before, after         operation_setting.ModelSquareSetting
+				wantBefore, wantAfter []string
+			}{
+				{
+					name:       "period and metric",
+					before:     operation_setting.ModelSquareSetting{SortMode: "usage", SortMetric: "tokens", SortDays: 7},
+					after:      operation_setting.ModelSquareSetting{SortMode: "usage", SortMetric: "requests", SortDays: 30},
+					wantBefore: []string{"alpha", "beta"},
+					wantAfter:  []string{"gamma", "beta", "alpha"},
+				},
+				{
+					name:       "pinned list backing array",
+					before:     operation_setting.ModelSquareSetting{SortMode: "mixed", SortMetric: "tokens", SortDays: 7, SortModels: []string{"gamma"}},
+					after:      operation_setting.ModelSquareSetting{SortMode: "mixed", SortMetric: "tokens", SortDays: 7, SortModels: []string{"beta"}},
+					wantBefore: []string{"gamma", "alpha", "beta"},
+					wantAfter:  []string{"beta", "alpha"},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					*operation_setting.GetModelSquareSetting() = tc.before
+					modelUsageCache = map[int]modelUsageCacheItem{}
+					// Publish after SQL has selected the old time window. Reloading
+					// JSON may reuse the existing slice's backing array as well.
+					encoded, err := common.Marshal(tc.after)
+					require.NoError(t, err)
+					const callback = "test:publish-model-square-options-after-query"
+					require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+						if tx.Statement.Table != "quota_data" {
+							return
+						}
+						common.OptionMapRWMutex.Lock()
+						err := common.Unmarshal(encoded, operation_setting.GetModelSquareSetting())
+						common.OptionMapRWMutex.Unlock()
+						require.NoError(t, err)
+					}))
+					t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(callback)) })
+					assert.Equal(t, tc.wantBefore, BuildModelSquareOrder(pricing).Recommended,
+						"an in-flight response must use the complete original configuration")
+					assert.Equal(t, tc.wantAfter, BuildModelSquareOrder(pricing).Recommended,
+						"the next response must use the complete newly published configuration")
+				})
+			}
+		})
+	}
+}

@@ -34,7 +34,10 @@ var (
 // GetModelUsageTotals returns each model's usage over the last days, cached
 // like the rankings. Without dashboard data there is no usage.
 func GetModelUsageTotals(days int) ([]model.ModelUsageTotal, error) {
-	if !common.DataExportEnabled {
+	common.OptionMapRWMutex.RLock()
+	dataExportEnabled := common.DataExportEnabled
+	common.OptionMapRWMutex.RUnlock()
+	if !dataExportEnabled {
 		return nil, nil
 	}
 	now := time.Now()
@@ -62,7 +65,12 @@ func BuildModelSquareOrder(pricing []model.Pricing) ModelSquareOrder {
 	for _, item := range pricing {
 		listed[item.ModelName] = struct{}{}
 	}
-	setting := operation_setting.GetModelSquareSetting()
+	// Save/reload publishes these fields together. Copy them before querying
+	// usage so a response cannot combine one period with another sort policy.
+	common.OptionMapRWMutex.RLock()
+	setting := *operation_setting.GetModelSquareSetting()
+	setting.SortModels = slices.Clone(setting.SortModels)
+	common.OptionMapRWMutex.RUnlock()
 	totals, err := GetModelUsageTotals(setting.SortDays)
 	if err != nil {
 		common.SysError(common.LogText("failed to load model usage for the model square: %s", err.Error()))
