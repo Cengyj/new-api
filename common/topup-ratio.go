@@ -1,7 +1,7 @@
 package common
 
 import (
-	"encoding/json"
+	"maps"
 	"sync"
 )
 
@@ -12,10 +12,17 @@ var topupGroupRatio = map[string]float64{
 }
 var topupGroupRatioMutex sync.RWMutex
 
+// GetTopupGroupRatios returns an immutable request snapshot for wallet pricing.
+func GetTopupGroupRatios() map[string]float64 {
+	topupGroupRatioMutex.RLock()
+	defer topupGroupRatioMutex.RUnlock()
+	return maps.Clone(topupGroupRatio)
+}
+
 func TopupGroupRatio2JSONString() string {
 	topupGroupRatioMutex.RLock()
 	defer topupGroupRatioMutex.RUnlock()
-	jsonBytes, err := json.Marshal(topupGroupRatio)
+	jsonBytes, err := Marshal(topupGroupRatio)
 	if err != nil {
 		SysError(LogText("error marshalling topup group ratio: %s", err.Error()))
 	}
@@ -23,10 +30,14 @@ func TopupGroupRatio2JSONString() string {
 }
 
 func UpdateTopupGroupRatioByJSONString(jsonStr string) error {
+	ratios := make(map[string]float64)
+	if err := UnmarshalJsonStr(jsonStr, &ratios); err != nil {
+		return err
+	}
 	topupGroupRatioMutex.Lock()
 	defer topupGroupRatioMutex.Unlock()
-	topupGroupRatio = make(map[string]float64)
-	return json.Unmarshal([]byte(jsonStr), &topupGroupRatio)
+	topupGroupRatio = ratios
+	return nil
 }
 
 func GetTopupGroupRatio(name string) float64 {

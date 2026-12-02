@@ -16,9 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getTopupInfo } from '../api'
 import {
@@ -26,6 +27,7 @@ import {
   mergePresetAmounts,
   getMinTopupAmount,
 } from '../lib'
+import { referralIdentity } from '../referral-api'
 import type {
   TopupInfo,
   PresetAmount,
@@ -85,40 +87,68 @@ function parsePaymentMethods(
 
 function parseWaffoPayMethods(data: unknown): WaffoPayMethod[] {
   return parseJsonArray(data)
-    .filter(
-      (item): item is Record<string, unknown> =>
-        !!item && typeof item === 'object'
-    )
-    .map((item) => ({
-      name: typeof item.name === 'string' ? item.name : '',
-      icon: typeof item.icon === 'string' ? item.icon : undefined,
-      payMethodType:
-        typeof item.payMethodType === 'string' ? item.payMethodType : undefined,
-      payMethodName:
-        typeof item.payMethodName === 'string' ? item.payMethodName : undefined,
-    }))
+    .flatMap((item, sourceIndex) => {
+      if (!item || typeof item !== 'object') return []
+      const method = item as Record<string, unknown>
+      return [
+        {
+          sourceIndex,
+          name: typeof method.name === 'string' ? method.name : '',
+          icon: typeof method.icon === 'string' ? method.icon : undefined,
+          payMethodType:
+            typeof method.payMethodType === 'string'
+              ? method.payMethodType
+              : undefined,
+          payMethodName:
+            typeof method.payMethodName === 'string'
+              ? method.payMethodName
+              : undefined,
+        },
+      ]
+    })
     .filter((item) => item.name)
 }
 
 function parseCreemProducts(data: unknown): CreemProduct[] {
-  return parseJsonArray(data)
-    .filter(
-      (item): item is Record<string, unknown> =>
-        !!item && typeof item === 'object'
-    )
-    .map((item) => {
-      const currency: CreemProduct['currency'] =
-        item.currency === 'EUR' ? 'EUR' : 'USD'
+  const products = new Map<string, CreemProduct>()
+  for (const raw of parseJsonArray(data)) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as Record<string, unknown>
+    if (typeof item.productId !== 'string' || !item.productId) continue
+    // Old configurations omitted the currency and displayed USD. An explicit
+    // unsupported value must not be presented as a different currency.
+    let currency: CreemProduct['currency'] = null
+    if (item.currency === undefined || item.currency === 'USD') {
+      currency = 'USD'
+    } else if (item.currency === 'EUR') {
+      currency = 'EUR'
+    }
 
-      return {
-        name: typeof item.name === 'string' ? item.name : '',
-        productId: typeof item.productId === 'string' ? item.productId : '',
-        price: Number(item.price) || 0,
-        quota: Number(item.quota) || 0,
+    const name = typeof item.name === 'string' ? item.name : ''
+    const price = typeof item.price === 'number' ? item.price : Number.NaN
+    const quota = typeof item.quota === 'number' ? item.quota : Number.NaN
+    const previous = products.get(item.productId)
+    if (!previous) {
+      products.set(item.productId, {
+        name,
+        productId: item.productId,
+        price,
+        quota,
         currency,
-      }
-    })
-    .filter((item) => item.name && item.productId)
+      })
+      continue
+    }
+    // Checkout selects by ID, including rows without a display name.
+    if (
+      previous.price !== price ||
+      previous.quota !== quota ||
+      previous.currency !== currency
+    ) {
+      previous.conflictingTerms = true
+    }
+    if (!previous.name) previous.name = name
+  }
+  return [...products.values()].filter((product) => product.name)
 }
 
 function parseAmountOptions(data: unknown): number[] {
@@ -166,17 +196,29 @@ function parseDiscountMap(data: unknown): Record<number, number> {
 }
 
 export function useTopupInfo() {
-  const [topupInfo, setTopupInfo] = useState<TopupInfo | null>(null)
+  const identity = useAuthStore(referralIdentity)
+  const request = useRef<AbortController | null>(null)
+  const [snapshot, setSnapshot] = useState<{
+    identity: string
+    data: TopupInfo
+  } | null>(null)
   const [presetAmounts, setPresetAmounts] = useState<PresetAmount[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
 
   const fetchTopupInfo = useCallback(async () => {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
     try {
       setLoading(true)
+      setLoadFailed(false)
 
-      const response = await getTopupInfo()
+      const response = await getTopupInfo(controller.signal)
+      if (controller.signal.aborted || referralIdentity() !== identity) return
 
       if (!response.success || !response.data) {
+        setLoadFailed(true)
         handleServerError(response)
         return
       }
@@ -195,7 +237,7 @@ export function useTopupInfo() {
         ),
       }
 
-      setTopupInfo(processedData)
+      setSnapshot({ identity, data: processedData })
 
       if (processedData.amount_options.length > 0) {
         const customPresets = mergePresetAmounts(
@@ -209,11 +251,16 @@ export function useTopupInfo() {
         setPresetAmounts(defaultPresets)
       }
     } catch (err) {
-      handleServerError(err)
+      if (!controller.signal.aborted && referralIdentity() === identity) {
+        setLoadFailed(true)
+        handleServerError(err)
+      }
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted && referralIdentity() === identity) {
+        setLoading(false)
+      }
     }
-  }, [])
+  }, [identity])
 
   useEffect(() => {
     let cancelled = false
@@ -224,13 +271,15 @@ export function useTopupInfo() {
 
     return () => {
       cancelled = true
+      request.current?.abort()
     }
   }, [fetchTopupInfo])
 
   return {
-    topupInfo,
-    presetAmounts,
+    topupInfo: snapshot?.identity === identity ? snapshot.data : null,
+    presetAmounts: snapshot?.identity === identity ? presetAmounts : [],
     loading,
+    loadFailed,
     refetch: fetchTopupInfo,
   }
 }

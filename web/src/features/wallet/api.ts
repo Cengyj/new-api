@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import axios, { type AxiosRequestConfig } from 'axios'
+
 import { api } from '@/lib/api'
 
 import type {
@@ -55,8 +57,13 @@ export function isApiSuccess(response: ApiResponse): boolean {
 /**
  * Get topup configuration info
  */
-export async function getTopupInfo(): Promise<TopupInfoResponse> {
-  const res = await api.get('/api/user/topup/info')
+export async function getTopupInfo(
+  signal?: AbortSignal
+): Promise<TopupInfoResponse> {
+  const res = await api.get('/api/user/topup/info', {
+    signal,
+    disableDuplicate: true,
+  })
   return res.data
 }
 
@@ -106,15 +113,38 @@ export async function calculateWaffoAmount(
   return res.data
 }
 
+function checkoutConfig(
+  signal?: AbortSignal,
+  onDispatch?: () => void
+): AxiosRequestConfig {
+  return {
+    skipBusinessError: true,
+    skipAuthRefresh: true,
+    skipErrorHandler: true,
+    signal,
+    adapter:
+      onDispatch &&
+      ((config) => {
+        const send = axios.getAdapter(api.defaults.adapter)
+        onDispatch()
+        return send(config)
+      }),
+  }
+}
+
 /**
  * Request regular payment
  */
 export async function requestPayment(
-  request: PaymentRequest
+  request: PaymentRequest,
+  signal?: AbortSignal,
+  onDispatch?: () => void
 ): Promise<PaymentResponse> {
-  const res = await api.post('/api/user/pay', request, {
-    skipBusinessError: true,
-  } as Record<string, unknown>)
+  const res = await api.post(
+    '/api/user/pay',
+    request,
+    checkoutConfig(signal, onDispatch)
+  )
   return {
     ...res.data,
     url: res.data.url || (res as unknown as { url?: string }).url,
@@ -125,11 +155,15 @@ export async function requestPayment(
  * Request Stripe payment
  */
 export async function requestStripePayment(
-  request: PaymentRequest
+  request: PaymentRequest,
+  signal?: AbortSignal,
+  onDispatch?: () => void
 ): Promise<StripePaymentResponse> {
-  const res = await api.post('/api/user/stripe/pay', request, {
-    skipBusinessError: true,
-  } as Record<string, unknown>)
+  const res = await api.post(
+    '/api/user/stripe/pay',
+    request,
+    checkoutConfig(signal, onDispatch)
+  )
   return res.data
 }
 
@@ -137,11 +171,15 @@ export async function requestStripePayment(
  * Request Creem payment
  */
 export async function requestCreemPayment(
-  request: CreemPaymentRequest
+  request: CreemPaymentRequest,
+  signal?: AbortSignal,
+  onDispatch?: () => void
 ): Promise<CreemPaymentResponse> {
-  const res = await api.post('/api/user/creem/pay', request, {
-    skipBusinessError: true,
-  } as Record<string, unknown>)
+  const res = await api.post(
+    '/api/user/creem/pay',
+    request,
+    checkoutConfig(signal, onDispatch)
+  )
   return res.data
 }
 
@@ -149,11 +187,15 @@ export async function requestCreemPayment(
  * Request Waffo payment
  */
 export async function requestWaffoPayment(
-  request: WaffoPaymentRequest
+  request: WaffoPaymentRequest,
+  signal?: AbortSignal,
+  onDispatch?: () => void
 ): Promise<WaffoPaymentResponse> {
-  const res = await api.post('/api/user/waffo/pay', request, {
-    skipBusinessError: true,
-  } as Record<string, unknown>)
+  const res = await api.post(
+    '/api/user/waffo/pay',
+    request,
+    checkoutConfig(signal, onDispatch)
+  )
   return res.data
 }
 
@@ -173,11 +215,15 @@ export async function calculateWaffoPancakeAmount(
  * Request Waffo Pancake payment
  */
 export async function requestWaffoPancakePayment(
-  request: WaffoPancakePaymentRequest
+  request: WaffoPancakePaymentRequest,
+  signal?: AbortSignal,
+  onDispatch?: () => void
 ): Promise<WaffoPancakePaymentResponse> {
-  const res = await api.post('/api/user/waffo-pancake/pay', request, {
-    skipBusinessError: true,
-  } as Record<string, unknown>)
+  const res = await api.post(
+    '/api/user/waffo-pancake/pay',
+    request,
+    checkoutConfig(signal, onDispatch)
+  )
   return res.data
 }
 
@@ -195,7 +241,9 @@ export async function getAffiliateCode(): Promise<AffiliateCodeResponse> {
 export async function transferAffiliateQuota(
   request: AffiliateTransferRequest
 ): Promise<AffiliateTransferResponse> {
-  const res = await api.post('/api/user/aff_transfer', request)
+  const res = await api.post('/api/user/aff_transfer', request, {
+    skipAuthRefresh: true,
+  })
   return res.data
 }
 
@@ -205,7 +253,8 @@ export async function transferAffiliateQuota(
 export async function getUserBillingHistory(
   page: number,
   pageSize: number,
-  keyword?: string
+  keyword?: string,
+  signal?: AbortSignal
 ): Promise<ApiResponse<BillingHistoryResponse>> {
   const params = new URLSearchParams({
     p: page.toString(),
@@ -214,7 +263,11 @@ export async function getUserBillingHistory(
   if (keyword) {
     params.append('keyword', keyword)
   }
-  const res = await api.get(`/api/user/topup/self?${params.toString()}`)
+  const res = await api.get(`/api/user/topup/self?${params.toString()}`, {
+    signal,
+    disableDuplicate: true,
+    skipErrorHandler: true,
+  })
   return res.data
 }
 
@@ -224,7 +277,8 @@ export async function getUserBillingHistory(
 export async function getAllBillingHistory(
   page: number,
   pageSize: number,
-  keyword?: string
+  keyword?: string,
+  signal?: AbortSignal
 ): Promise<ApiResponse<BillingHistoryResponse>> {
   const params = new URLSearchParams({
     p: page.toString(),
@@ -233,7 +287,11 @@ export async function getAllBillingHistory(
   if (keyword) {
     params.append('keyword', keyword)
   }
-  const res = await api.get(`/api/user/topup?${params.toString()}`)
+  const res = await api.get(`/api/user/topup?${params.toString()}`, {
+    signal,
+    disableDuplicate: true,
+    skipErrorHandler: true,
+  })
   return res.data
 }
 
@@ -241,8 +299,13 @@ export async function getAllBillingHistory(
  * Complete a pending order (admin only)
  */
 export async function completeOrder(
-  request: CompleteOrderRequest
+  request: CompleteOrderRequest,
+  signal?: AbortSignal
 ): Promise<ApiResponse> {
-  const res = await api.post('/api/user/topup/complete', request)
+  const res = await api.post('/api/user/topup/complete', request, {
+    signal,
+    skipAuthRefresh: true,
+    skipErrorHandler: true,
+  })
   return res.data
 }

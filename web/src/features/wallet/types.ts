@@ -38,12 +38,15 @@ export type AmountResponse = ApiResponse<string>
 export type PaymentResponse = ApiResponse<Record<string, unknown>> & {
   url?: string
 }
-export type StripePaymentResponse = ApiResponse<{ pay_link: string }>
+export type StripePaymentResponse = ApiResponse<{
+  pay_link: string
+  order_id?: string
+}>
 export type AffiliateCodeResponse = ApiResponse<string>
 export type AffiliateTransferResponse = ApiResponse
 export type CreemPaymentResponse = ApiResponse<{ checkout_url: string }>
 export type WaffoPaymentResponse = ApiResponse<
-  { payment_url?: string } | string
+  { payment_url?: string; order_id?: string } | string
 >
 export type WaffoPancakePaymentResponse = ApiResponse<
   | {
@@ -64,6 +67,8 @@ export type WaffoPancakePaymentResponse = ApiResponse<
  * Creem product configuration
  */
 export interface CreemProduct {
+  /** The catalog contains different purchase terms for this ID. */
+  conflictingTerms?: boolean
   /** Product display name */
   name: string
   /** Creem product ID */
@@ -72,8 +77,8 @@ export interface CreemProduct {
   price: number
   /** Quota amount to credit */
   quota: number
-  /** Currency (USD or EUR) */
-  currency: 'USD' | 'EUR'
+  /** Supported display currency; null means an invalid product configuration. */
+  currency: 'USD' | 'EUR' | null
 }
 
 /**
@@ -84,6 +89,7 @@ export interface CreemPaymentRequest {
   product_id: string
   /** Payment method identifier */
   payment_method: 'creem'
+  expected_offer: Pick<CreemProduct, 'price' | 'currency' | 'quota'>
 }
 
 /**
@@ -106,6 +112,8 @@ export interface PaymentMethod {
  * Waffo payment method configuration
  */
 export interface WaffoPayMethod {
+  /** Original server-list index, retained when entries cannot be displayed. */
+  sourceIndex?: number
   /** Display name of payment method */
   name: string
   /** Optional icon path */
@@ -194,6 +202,9 @@ export interface WaffoPaymentRequest {
   amount: number
   /** Optional server-side Waffo payment method index */
   pay_method_index?: number
+  /** Selected method identity; both fields are sent, including explicit empty values. */
+  pay_method_type?: string
+  pay_method_name?: string
 }
 
 /**
@@ -216,6 +227,8 @@ export interface AmountRequest {
  * Affiliate quota transfer request
  */
 export interface AffiliateTransferRequest {
+  /** Stable identifier reused for result lookup and retry */
+  request_id: string
   /** Quota amount to transfer */
   quota: number
 }
@@ -247,7 +260,7 @@ export interface UserWalletData {
 /**
  * Topup record status
  */
-export type TopupStatus = 'success' | 'pending' | 'expired'
+export type TopupStatus = 'success' | 'pending' | 'expired' | 'failed'
 
 /**
  * Topup billing record
@@ -257,14 +270,18 @@ export interface TopupRecord {
   id: number
   /** User ID */
   user_id: number
-  /** Topup amount (quota) */
+  /** Legacy topup amount; units depend on the payment provider. */
   amount: number
+  /** Frozen wallet quota; absent or null for legacy orders. */
+  credited_quota?: number | null
   /** Payment amount (actual money paid) */
   money: number
   /** Trade/order number */
   trade_no: string
   /** Payment method type */
   payment_method: string
+  /** Payment provider determines the stored amount's unit semantics. */
+  payment_provider?: string
   /** Creation timestamp */
   create_time: number
   /** Completion timestamp */

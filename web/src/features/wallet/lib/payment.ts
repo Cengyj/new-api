@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { isAxiosError } from 'axios'
+
 import { getServerMessage } from '@/lib/server-error-message'
 
 import {
@@ -24,7 +26,13 @@ import {
   DEFAULT_PAYMENT_TYPE,
   DEFAULT_MIN_TOPUP,
 } from '../constants'
-import type { PaymentMethod, PresetAmount, TopupInfo } from '../types'
+import type {
+  ApiResponse,
+  CreemProduct,
+  PaymentMethod,
+  PresetAmount,
+  TopupInfo,
+} from '../types'
 
 // ============================================================================
 // Payment Processing Functions
@@ -46,14 +54,70 @@ export function getPaymentErrorTranslation(
   return getServerMessage(body)
 }
 
-/**
- * Check if browser is Safari
- */
-function isSafariBrowser(): boolean {
+// An intermediary can replace the response after the write. An HTTP status
+// alone is not an application refusal, even for a client-error response.
+export function hasPaymentDeclineResponse(error: unknown): boolean {
+  if (!isAxiosError<ApiResponse>(error)) return false
+  const response = error.response
   return (
-    navigator.userAgent.includes('Safari') &&
-    !navigator.userAgent.includes('Chrome')
+    !!response &&
+    response.status >= 400 &&
+    response.status < 500 &&
+    (response.data?.success === false || response.data?.message === 'error')
   )
+}
+
+export function isValidTopupAmount(amount: number): boolean {
+  return Number.isSafeInteger(amount) && amount > 0
+}
+
+export function isPurchasableCreemProduct(
+  product: CreemProduct
+): product is CreemProduct & { currency: 'USD' | 'EUR' } {
+  return (
+    !!product.productId.trim() &&
+    !product.conflictingTerms &&
+    (product.currency === 'USD' || product.currency === 'EUR') &&
+    Number.isFinite(product.price) &&
+    product.price >= 0.01 &&
+    Number(product.price.toFixed(2)) === product.price &&
+    isValidTopupAmount(product.quota)
+  )
+}
+
+export function isSafePaymentUrl(
+  value: unknown,
+  allowDeepLink = false
+): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false
+  try {
+    const url = new URL(value)
+    if (url.protocol === 'http:' || url.protocol === 'https:') return true
+    // Waffo explicitly supports provider DEEPLINK actions. Preserve payment
+    // app protocols while rejecting targets that execute or load local code.
+    return (
+      allowDeepLink &&
+      ![
+        'javascript:',
+        'data:',
+        'vbscript:',
+        'file:',
+        'blob:',
+        'about:',
+      ].includes(url.protocol)
+    )
+  } catch {
+    return false
+  }
+}
+
+// The order response may arrive after the browser's popup allowance expires.
+export function navigateToPayment(url: string): void {
+  const link = document.createElement('a')
+  link.href = url
+  link.target = '_self'
+  link.rel = 'noreferrer'
+  link.click()
 }
 
 /**
@@ -63,14 +127,13 @@ export function submitPaymentForm(
   url: string,
   params: Record<string, unknown>
 ): void {
+  if (!isSafePaymentUrl(url)) throw new Error('Invalid payment redirect URL')
   const form = document.createElement('form')
   form.action = url
   form.method = 'POST'
 
-  // Don't open in new tab for Safari
-  if (!isSafariBrowser()) {
-    form.target = '_blank'
-  }
+  form.target = '_parent'
+  form.rel = 'noreferrer'
 
   // Add form parameters
   Object.entries(params).forEach(([key, value]) => {
@@ -81,9 +144,26 @@ export function submitPaymentForm(
     form.appendChild(input)
   })
 
-  document.body.appendChild(form)
-  form.submit()
-  document.body.removeChild(form)
+  // A current-tab form POST can still send Referer with rel=noreferrer.
+  // Scope the policy to this submission without changing the wallet document.
+  const frame = document.createElement('iframe')
+  frame.hidden = true
+  document.body.appendChild(frame)
+  try {
+    const checkoutDocument = frame.contentDocument
+    if (!checkoutDocument) throw new Error('Payment form unavailable')
+    const policy = checkoutDocument.createElement('meta')
+    policy.name = 'referrer'
+    policy.content = 'no-referrer'
+    checkoutDocument.head.appendChild(policy)
+    checkoutDocument.body.appendChild(form)
+    form.submit()
+  } catch (error) {
+    frame.remove()
+    throw error
+  }
+  // WebKit queues the navigation and drops it if its frame is removed now.
+  setTimeout(() => frame.remove(), 0)
 }
 
 /**
@@ -190,6 +270,22 @@ export function getMinTopupAmount(topupInfo: TopupInfo | null): number {
   }
 
   return DEFAULT_MIN_TOPUP
+}
+
+/** Keep each checkout's minimum independent of other enabled providers. */
+export function getPaymentMethodMinTopup(
+  topupInfo: TopupInfo | null,
+  method: PaymentMethod
+): number {
+  let minimum = topupInfo?.min_topup ?? DEFAULT_MIN_TOPUP
+  if (isStripePayment(method.type)) {
+    minimum = topupInfo?.stripe_min_topup ?? DEFAULT_MIN_TOPUP
+  } else if (isWaffoPayment(method.type)) {
+    minimum = topupInfo?.waffo_min_topup ?? DEFAULT_MIN_TOPUP
+  } else if (isWaffoPancakePayment(method.type)) {
+    minimum = topupInfo?.waffo_pancake_min_topup ?? DEFAULT_MIN_TOPUP
+  }
+  return Math.max(minimum, method.min_topup || 0)
 }
 
 /**

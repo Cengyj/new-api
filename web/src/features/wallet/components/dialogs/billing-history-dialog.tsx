@@ -17,21 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Search, Copy, Check, ChevronLeft, ChevronRight } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
+import { ErrorState } from '@/components/error-state'
 import { StatusBadge } from '@/components/status-badge'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -45,10 +37,16 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
-import { formatCurrencyFromUSD } from '@/lib/currency'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatCurrencyFromUSD, formatQuotaWithCurrency } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
+import { useAuthStore } from '@/stores/auth-store'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
-import { useBillingHistory } from '../../hooks/use-billing-history'
+import {
+  billingHistoryIdentity,
+  useBillingHistory,
+} from '../../hooks/use-billing-history'
 import {
   getStatusConfig,
   getPaymentMethodName,
@@ -57,14 +55,30 @@ import {
 
 interface BillingHistoryDialogProps {
   open: boolean
+  initialKeyword?: string
+  personalOnly?: boolean
   onOpenChange: (open: boolean) => void
 }
 
-export function BillingHistoryDialog({
+export function BillingHistoryDialog(props: BillingHistoryDialogProps) {
+  const identity = useAuthStore(billingHistoryIdentity)
+  return (
+    <BillingHistoryContent
+      key={`${identity}:${!!props.personalOnly}:${props.initialKeyword ?? ''}:${props.open}`}
+      {...props}
+    />
+  )
+}
+
+function BillingHistoryContent({
   open,
   onOpenChange,
+  initialKeyword,
+  personalOnly,
 }: BillingHistoryDialogProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const currency = useSystemConfigStore((state) => state.config.currency)
   const {
     records,
     total,
@@ -72,21 +86,36 @@ export function BillingHistoryDialog({
     pageSize,
     keyword,
     loading,
+    loadFailed,
     completing,
-    isAdmin,
+    canManageOrders,
     handlePageChange,
     handlePageSizeChange,
     handleSearch,
     handleCompleteOrder,
-  } = useBillingHistory()
+    refresh,
+  } = useBillingHistory({ initialKeyword, enabled: open, personalOnly })
 
   const [confirmTradeNo, setConfirmTradeNo] = useState<string | null>(null)
   const { copyToClipboard, copiedText } = useCopyToClipboard({ notify: false })
 
   const totalPages = Math.ceil(total / pageSize)
+  const canConfirm =
+    canManageOrders &&
+    !loading &&
+    !loadFailed &&
+    records.some(
+      (record) =>
+        record.trade_no === confirmTradeNo && record.status === 'pending'
+    )
+  useEffect(() => {
+    if (confirmTradeNo && !loading && !completing && !canConfirm) {
+      setConfirmTradeNo(null)
+    }
+  }, [canConfirm, completing, confirmTradeNo, loading])
 
   const handleConfirmComplete = async () => {
-    if (confirmTradeNo) {
+    if (confirmTradeNo && canConfirm) {
       const success = await handleCompleteOrder(confirmTradeNo)
       if (success) {
         setConfirmTradeNo(null)
@@ -98,7 +127,9 @@ export function BillingHistoryDialog({
     <>
       <Dialog
         open={open}
-        onOpenChange={onOpenChange}
+        onOpenChange={(open) => {
+          if (open || !completing) onOpenChange(open)
+        }}
         title={t('Billing History')}
         description={t(
           'View your topup transaction records and payment history'
@@ -172,7 +203,14 @@ export function BillingHistoryDialog({
                 )}
               </div>
             )}
-            {!loading && records.length === 0 && (
+            {!loading && loadFailed && (
+              <ErrorState
+                className='min-h-40'
+                description={t('Failed to load billing history')}
+                onRetry={() => void refresh()}
+              />
+            )}
+            {!loading && !loadFailed && records.length === 0 && (
               <div className='text-muted-foreground flex min-h-40 flex-col items-center justify-center py-10 text-center'>
                 <p className='text-sm font-medium'>
                   {t('No billing records found')}
@@ -184,10 +222,32 @@ export function BillingHistoryDialog({
                 </p>
               </div>
             )}
-            {!loading && records.length > 0 && (
+            {!loading && !loadFailed && records.length > 0 && (
               <div className='space-y-3'>
                 {records.map((record) => {
                   const statusConfig = getStatusConfig(record.status)
+                  // Frozen quota is authoritative. Only legacy orders need
+                  // the provider's historical Amount units (Creem uses quota).
+                  const creditedQuota = record.credited_quota
+                  const isStripe = record.payment_provider === 'stripe'
+                  const quota =
+                    creditedQuota ??
+                    (record.payment_provider === 'creem' ? record.amount : null)
+                  const formatAmount =
+                    quota != null
+                      ? formatQuotaWithCurrency
+                      : formatCurrencyFromUSD
+                  // Token display must not lose integer quota units in a
+                  // quota -> USD -> quota floating-point round trip.
+                  const displayAmount =
+                    quota != null && currency.quotaDisplayType === 'TOKENS'
+                      ? formatNumber(quota, locale)
+                      : formatAmount(quota ?? record.amount, {
+                          digitsLarge: 2,
+                          digitsSmall: 2,
+                          abbreviate: false,
+                          locale,
+                        })
                   return (
                     <div
                       key={record.id}
@@ -195,7 +255,7 @@ export function BillingHistoryDialog({
                     >
                       {/* Header Row */}
                       <div className='flex items-start justify-between gap-2'>
-                        <div className='flex-1 space-y-1'>
+                        <div className='min-w-0 flex-1 space-y-1'>
                           <div className='flex min-w-0 items-center gap-2'>
                             <code className='text-foreground truncate font-mono text-sm'>
                               {record.trade_no}
@@ -203,7 +263,7 @@ export function BillingHistoryDialog({
                             <Button
                               variant='ghost'
                               size='sm'
-                              className='h-5 w-5 p-0'
+                              className='h-5 w-5 shrink-0 p-0'
                               onClick={() => copyToClipboard(record.trade_no)}
                             >
                               {copiedText === record.trade_no ? (
@@ -212,7 +272,7 @@ export function BillingHistoryDialog({
                                 <Copy className='h-3 w-3' />
                               )}
                             </Button>
-                            {isAdmin && record.user_id != null && (
+                            {canManageOrders && record.user_id != null && (
                               <StatusBadge
                                 label={`${t('User ID')}: ${record.user_id}`}
                                 variant='neutral'
@@ -226,6 +286,7 @@ export function BillingHistoryDialog({
                           </div>
                         </div>
                         <StatusBadge
+                          className='shrink-0'
                           label={t(statusConfig.label)}
                           variant={statusConfig.variant}
                           showDot
@@ -245,28 +306,29 @@ export function BillingHistoryDialog({
                         </div>
                         <div className='space-y-1'>
                           <Label className='text-muted-foreground text-xs'>
-                            {t('Amount')}
+                            {t('Quota')}
                           </Label>
                           <div className='text-sm font-semibold'>
-                            {formatCurrencyFromUSD(record.amount, {
-                              digitsLarge: 2,
-                              digitsSmall: 2,
-                              abbreviate: false,
-                            })}
+                            {isStripe && creditedQuota == null
+                              ? t('Not recorded')
+                              : displayAmount}
                           </div>
                         </div>
                         <div className='space-y-1'>
                           <Label className='text-muted-foreground text-xs'>
-                            {t('Payment')}
+                            {isStripe ? t('Quantity') : t('Price')}
                           </Label>
                           <div className='text-sm font-semibold text-red-600'>
-                            {formatNumber(record.money)}
+                            {formatNumber(
+                              isStripe ? record.amount : record.money,
+                              locale
+                            )}
                           </div>
                         </div>
                       </div>
 
                       {/* Admin Actions */}
-                      {isAdmin && record.status === 'pending' && (
+                      {canManageOrders && record.status === 'pending' && (
                         <div className='mt-4 flex justify-end'>
                           <Button
                             size='sm'
@@ -286,7 +348,7 @@ export function BillingHistoryDialog({
           </div>
 
           {/* Pagination */}
-          {!loading && records.length > 0 && (
+          {!loading && !loadFailed && records.length > 0 && (
             <div className='flex flex-col items-center gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between'>
               <div className='text-muted-foreground text-xs sm:text-sm'>
                 {t('Showing')} {(page - 1) * pageSize + 1}-
@@ -323,32 +385,27 @@ export function BillingHistoryDialog({
       </Dialog>
 
       {/* Confirm Complete Order Dialog */}
-      <AlertDialog
-        open={!!confirmTradeNo}
-        onOpenChange={(open) => !open && setConfirmTradeNo(null)}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('Complete Order')}</AlertDialogTitle>
-            <AlertDialogDescription>
+      <ConfirmDialog
+        open={!!confirmTradeNo && (completing || canConfirm)}
+        onOpenChange={(open) => !open && !completing && setConfirmTradeNo(null)}
+        title={t('Complete Order')}
+        desc={
+          <div className='space-y-2'>
+            <p>
               {t(
                 'Are you sure you want to manually complete this order? The user will be credited with the corresponding quota.'
               )}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={completing}>
-              {t('Cancel')}
-            </AlertDialogCancel>
-            <AlertDialogAction
-              onClick={handleConfirmComplete}
-              disabled={completing}
-            >
-              {completing ? t('Processing...') : t('Confirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+            </p>
+            <p>
+              {t('Order number')}:{' '}
+              <code className='break-all'>{confirmTradeNo}</code>
+            </p>
+          </div>
+        }
+        handleConfirm={handleConfirmComplete}
+        isLoading={completing}
+        confirmText={completing ? t('Processing...') : t('Confirm')}
+      />
     </>
   )
 }

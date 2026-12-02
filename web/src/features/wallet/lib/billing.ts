@@ -46,13 +46,18 @@ export const STATUS_CONFIG: Record<TopupStatus, StatusConfig> = {
     variant: 'danger',
     label: 'Expired',
   },
+  failed: {
+    variant: 'danger',
+    label: 'Failed',
+  },
 }
 
 /**
  * Get status badge configuration
  */
 export function getStatusConfig(status: TopupStatus): StatusConfig {
-  return STATUS_CONFIG[status] || STATUS_CONFIG.pending
+  if (Object.hasOwn(STATUS_CONFIG, status)) return STATUS_CONFIG[status]
+  return { variant: 'neutral', label: 'Unknown' }
 }
 
 /**

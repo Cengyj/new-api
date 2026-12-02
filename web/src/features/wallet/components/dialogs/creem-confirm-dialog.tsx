@@ -24,6 +24,7 @@ import { Button } from '@/components/ui/button'
 import { formatNumber } from '@/lib/format'
 
 import { formatCreemPrice } from '../../lib/format'
+import { isPurchasableCreemProduct } from '../../lib/payment'
 import type { CreemProduct } from '../../types'
 
 interface CreemConfirmDialogProps {
@@ -44,11 +45,14 @@ export function CreemConfirmDialog({
   const { t } = useTranslation()
 
   if (!product) return null
+  const purchasable = isPurchasableCreemProduct(product)
 
   return (
     <Dialog
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen || !processing) onOpenChange(nextOpen)
+      }}
       title={t('Confirm Creem Purchase')}
       description={t('Review your purchase details before proceeding.')}
       contentClassName='max-sm:w-[calc(100vw-1.5rem)] sm:max-w-[425px]'
@@ -64,7 +68,7 @@ export function CreemConfirmDialog({
           >
             {t('Cancel')}
           </Button>
-          <Button onClick={onConfirm} disabled={processing}>
+          <Button onClick={onConfirm} disabled={processing || !purchasable}>
             {processing && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
             {t('Confirm Payment')}
           </Button>
@@ -79,7 +83,9 @@ export function CreemConfirmDialog({
         <div className='flex items-center justify-between'>
           <span className='text-muted-foreground'>{t('Price')}</span>
           <span className='text-primary font-medium'>
-            {formatCreemPrice(product.price, product.currency)}
+            {purchasable
+              ? formatCreemPrice(product.price, product.currency)
+              : t('Product configuration error')}
           </span>
         </div>
         <div className='flex items-center justify-between'>
