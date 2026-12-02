@@ -199,6 +199,23 @@ func TestJSONColumnDatabaseRoundTrip(t *testing.T) {
 			assert.Equal(t, Properties{}, empty.Properties)
 			assert.Equal(t, TaskPrivateData{}, empty.PrivateData)
 			assert.Nil(t, empty.Payload)
+
+			// Inline results remain available to the submit presenter but must
+			// not survive persistence. Ordinary task result URLs must survive.
+			for _, discarded := range []bool{false, true} {
+				inline := TaskPrivateData{ResultURL: "data:image/png;base64,aW1hZ2U=", ResultDiscarded: discarded}
+				record := row{Name: "image-result", PrivateData: inline}
+				require.NoError(t, table.Create(&record).Error)
+				assert.Equal(t, inline, record.PrivateData, "saving must not erase the response in memory")
+				var loaded row
+				require.NoError(t, table.First(&loaded, record.ID).Error)
+				assert.Equal(t, discarded, loaded.PrivateData.ResultDiscarded)
+				if discarded {
+					assert.Empty(t, loaded.PrivateData.ResultURL)
+				} else {
+					assert.Equal(t, inline.ResultURL, loaded.PrivateData.ResultURL)
+				}
+			}
 		})
 	}
 }

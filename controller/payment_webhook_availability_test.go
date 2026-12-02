@@ -776,6 +776,8 @@ func TestSubscriptionEpayCallbacksBindMerchantAndQuotedAmount(t *testing.T) {
 					settled := false
 					var firstPayload string
 					var firstCompleted int64
+					const privateQuery = "private-subscription-callback-query"
+					output := walletPaymentLogCapture(t)
 					for _, step := range []struct {
 						name, merchant, money string
 						success               bool
@@ -794,7 +796,7 @@ func TestSubscriptionEpayCallbacksBindMerchantAndQuotedAmount(t *testing.T) {
 						{"duplicate", "epay_fixture", "12.35", true},
 					} {
 						platform.Config.PartnerID = step.merchant
-						signed, err := platform.SignParams(map[string]string{"type": "alipay", "name": "fixture", "money": step.money, "out_trade_no": order.TradeNo, "trade_status": epay.StatusTradeSuccess})
+						signed, err := platform.SignParams(map[string]string{"type": "alipay", "name": "fixture", "money": step.money, "out_trade_no": order.TradeNo, "trade_status": epay.StatusTradeSuccess, "private_query": privateQuery})
 						require.NoError(t, err, step.name)
 						verified, err := GetEpayClient().Verify(signed)
 						require.NoError(t, err, step.name)
@@ -810,6 +812,11 @@ func TestSubscriptionEpayCallbacksBindMerchantAndQuotedAmount(t *testing.T) {
 						}
 						recorder := httptest.NewRecorder()
 						router.ServeHTTP(recorder, request)
+						assert.NotContains(t, output.String(), privateQuery, step.name)
+						assert.NotContains(t, output.String(), signed["sign"], step.name)
+						if step.merchant != operation_setting.EpayId {
+							assert.Contains(t, output.String(), order.TradeNo, "merchant rejection remains diagnosable: %s", step.name)
+						}
 						wantResult := "fail"
 						if step.success {
 							wantResult = "success"
@@ -998,54 +1005,76 @@ func TestWalletEpayCallbackRequiresQuotedOrderAmount(t *testing.T) {
 }
 
 func TestWalletEpayCallbackRequiresConfiguredMerchant(t *testing.T) {
-	for _, merchant := range []string{"", " ", "another_merchant", "epay_fixture"} {
-		t.Run(fmt.Sprintf("merchant_%q", merchant), func(t *testing.T) {
-			router, keys := walletWebhookFixture(t)
-			order := walletWebhookOrder(t, model.PaymentProviderEpay, "epay-merchant-binding")
-			params := map[string]string{
-				"pid": merchant, "type": "alipay", "name": "fixture", "money": "100.00",
-				"out_trade_no": order.TradeNo, "trade_status": epay.StatusTradeSuccess,
-			}
-			signed, err := epay.GenerateParamsWithError(params, operation_setting.EpayKey)
-			require.NoError(t, err)
-			verified, err := GetEpayClient().Verify(signed)
-			require.NoError(t, err)
-			require.True(t, verified.VerifyStatus, "merchant binding must be checked after real signature verification")
-			form := url.Values{}
-			for key, value := range signed {
-				form.Set(key, value)
-			}
-			request := httptest.NewRequest(http.MethodPost, "/epay", strings.NewReader(form.Encode()))
-			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			recorder := httptest.NewRecorder()
-			router.ServeHTTP(recorder, request)
-			var invitee model.User
-			require.NoError(t, model.DB.First(&invitee, 902).Error)
-			var facts int64
-			require.NoError(t, model.DB.Model(&model.ReferralRebate{}).Count(&facts).Error)
-			if merchant != operation_setting.EpayId {
-				assert.Equal(t, "fail", recorder.Body.String())
-				assert.Equal(t, -10, invitee.Quota)
-				assert.Zero(t, facts)
-				require.NoError(t, model.DB.First(order, order.Id).Error)
-				assert.Equal(t, common.TopUpStatusPending, order.Status)
-			} else {
-				assert.Equal(t, "success", recorder.Body.String())
+	merchantPrivate, merchantPublic := newEpayRSAKeyPairForTest(t)
+	platformPrivate, platformPublic := newEpayRSAKeyPairForTest(t)
+	for _, signType := range []string{epay.SignTypeMD5, epay.SignTypeRSA} {
+		for _, merchant := range []string{"", " ", "another_merchant", "epay_fixture"} {
+			t.Run(fmt.Sprintf("%s/merchant_%q", signType, merchant), func(t *testing.T) {
+				router, _ := walletWebhookFixture(t)
+				router.GET("/epay", EpayNotify)
+				order := walletWebhookOrder(t, model.PaymentProviderEpay, "epay-merchant-binding")
+				payment := operation_setting.GetPaymentSetting()
+				payment.EpaySignType = signType
+				payment.EpayMerchantPrivateKey, payment.EpayPlatformPublicKey = merchantPrivate, platformPublic
+				platform, err := epay.NewClient(&epay.Config{PartnerID: merchant, Key: operation_setting.EpayKey, SignType: signType, MerchantPrivateKey: platformPrivate, PlatformPublicKey: merchantPublic}, operation_setting.PayAddress)
+				require.NoError(t, err)
+				const privateQuery = "private-wallet-callback-query"
+				params := map[string]string{
+					"type": "alipay", "name": "fixture", "money": "100.00", "private_query": privateQuery,
+					"out_trade_no": order.TradeNo, "trade_status": epay.StatusTradeSuccess,
+				}
+				signed, err := platform.SignParams(params)
+				require.NoError(t, err)
+				verified, err := GetEpayClient().Verify(signed)
+				require.NoError(t, err)
+				require.True(t, verified.VerifyStatus, "merchant binding must be checked after real signature verification")
+				form := url.Values{}
+				for key, value := range signed {
+					form.Set(key, value)
+				}
+				output := walletPaymentLogCapture(t)
+				request := httptest.NewRequest(http.MethodGet, "/epay?"+form.Encode(), nil)
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, request)
+				assert.NotContains(t, output.String(), privateQuery)
+				assert.NotContains(t, output.String(), signed["sign"])
+				assert.Contains(t, output.String(), order.TradeNo, "callback outcome remains diagnosable")
+				var invitee model.User
+				require.NoError(t, model.DB.First(&invitee, 902).Error)
+				var facts int64
+				require.NoError(t, model.DB.Model(&model.ReferralRebate{}).Count(&facts).Error)
+				if merchant != operation_setting.EpayId {
+					assert.Equal(t, "fail", recorder.Body.String())
+					assert.Equal(t, -10, invitee.Quota)
+					assert.Zero(t, facts)
+					require.NoError(t, model.DB.First(order, order.Id).Error)
+					assert.Equal(t, common.TopUpStatusPending, order.Status)
+				} else {
+					assert.Equal(t, "success", recorder.Body.String())
+					assert.Equal(t, 990, invitee.Quota)
+					assert.EqualValues(t, 1, facts)
+				}
+				// The original order remains recoverable by the matching merchant;
+				// a replay after success cannot credit either wallet a second time.
+				platform.Config.PartnerID = operation_setting.EpayId
+				signed, err = platform.SignParams(params)
+				require.NoError(t, err)
+				for key, value := range signed {
+					form.Set(key, value)
+				}
+				for range 2 {
+					retry := httptest.NewRecorder()
+					request := httptest.NewRequest(http.MethodPost, "/epay", strings.NewReader(form.Encode()))
+					request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					router.ServeHTTP(retry, request)
+					assert.Equal(t, "success", retry.Body.String())
+				}
+				require.NoError(t, model.DB.First(&invitee, 902).Error)
+				require.NoError(t, model.DB.Model(&model.ReferralRebate{}).Count(&facts).Error)
 				assert.Equal(t, 990, invitee.Quota)
 				assert.EqualValues(t, 1, facts)
-			}
-			// The original order remains recoverable by the matching merchant;
-			// a replay after success cannot credit either wallet a second time.
-			for range 2 {
-				retry := httptest.NewRecorder()
-				router.ServeHTTP(retry, walletWebhookRequest(t, keys, model.PaymentProviderEpay, order.TradeNo, "100.00", true))
-				assert.Equal(t, "success", retry.Body.String())
-			}
-			require.NoError(t, model.DB.First(&invitee, 902).Error)
-			require.NoError(t, model.DB.Model(&model.ReferralRebate{}).Count(&facts).Error)
-			assert.Equal(t, 990, invitee.Quota)
-			assert.EqualValues(t, 1, facts)
-		})
+			})
+		}
 	}
 }
 
@@ -7609,7 +7638,8 @@ func TestWalletPricingReadersSynchronizeWithSaveAndReload(t *testing.T) {
 						case "creem_mode":
 							value = request.URL.Host
 						}
-						body, err := common.Marshal(map[string]string{"url": value, "checkout_url": value})
+						checkoutURL := "https://checkout.example.invalid/payment?" + url.Values{"observed": {value}}.Encode()
+						body, err := common.Marshal(map[string]string{"url": checkoutURL, "checkout_url": checkoutURL})
 						if err != nil {
 							return nil, err
 						}
@@ -7689,10 +7719,22 @@ func TestWalletPricingReadersSynchronizeWithSaveAndReload(t *testing.T) {
 							return "invalid", nil
 						}
 						return "valid", nil
-					case "stripe_price_id", "stripe_api_key", "stripe_promotion":
-						return genStripeLink("reader-fixture", "", "", 1, "https://fixture.invalid/success", "https://fixture.invalid/cancel")
-					case "creem_api_key", "creem_mode":
-						return genCreemLink(t.Context(), "reader-fixture", &CreemProduct{ProductId: "prod_fixture"}, "", "")
+					case "stripe_price_id", "stripe_api_key", "stripe_promotion", "creem_api_key", "creem_mode":
+						var checkoutURL string
+						var err error
+						if strings.HasPrefix(scenario.reader, "stripe_") {
+							checkoutURL, err = genStripeLink("reader-fixture", "", "", 1, "https://fixture.invalid/success", "https://fixture.invalid/cancel")
+						} else {
+							checkoutURL, err = genCreemLink(t.Context(), "reader-fixture", &CreemProduct{ProductId: "prod_fixture"}, "", "")
+						}
+						if err != nil {
+							return "", err
+						}
+						parsed, err := url.Parse(checkoutURL)
+						if err != nil {
+							return "", err
+						}
+						return parsed.Query().Get("observed"), nil
 					case "epay_checkout_method":
 						request := httptest.NewRequest(http.MethodPost, "/pricing-epay", strings.NewReader(`{"amount":100,"payment_method":"alipay"}`))
 						request.Header.Set("Content-Type", "application/json")

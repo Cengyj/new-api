@@ -57,11 +57,13 @@
 ---
 
 > [!IMPORTANT]
-> Custom repository: [Cengyj/new-api](https://github.com/Cengyj/new-api). The current custom version has merged official [new-api `v1.0.0-rc.51`](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.51) (`c9c6da2786b6a0912215127e78e28fbc6650c85f`), retaining invitation recharge rebates and subsequent local improvements. This records source integration; this change does not publish or deploy a new image. After an authorized publishing run passes image verification, the existing GHCR workflow publishes custom images to `ghcr.io/cengyj/new-api` with version-aligned tags `v1.0.0-rc.51`, `v1.0.0-rc.51-amd64`, `latest`, and `latest-amd64`. These tags target `linux/amd64`. The old `referral-rebate-rc45-amd64` tag is retained as a compatibility alias, not an upstream version indicator.
+> Custom repository: [Cengyj/new-api](https://github.com/Cengyj/new-api). The current custom version has merged official [new-api `v1.0.0-rc.52`](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.52) (`04dfcbb7128982d78b63a2ecb15f6d20c7305f44`), retaining invitation recharge rebates and subsequent local improvements. This records source integration; this change does not publish or deploy a new image. After an authorized publishing run passes image verification, the existing GHCR workflow publishes custom images to `ghcr.io/cengyj/new-api` with version-aligned tags `v1.0.0-rc.52`, `v1.0.0-rc.52-amd64`, `latest`, and `latest-amd64`. These tags target `linux/amd64`. The old `referral-rebate-rc45-amd64` tag is retained as a compatibility alias, not an upstream version indicator.
 >
-> The upstream Docker examples below use `calciumion/new-api` and do not install this customization. The sample Compose file accepts `NEW_API_IMAGE=ghcr.io/cengyj/new-api:v1.0.0-rc.51`; use this tag only after its publishing workflow completes successfully. Production deployments should use the verified digest recorded by the GHCR workflow. Preserve your existing production Compose settings when changing the image.
+> The upstream Docker examples below use `calciumion/new-api` and do not install this customization. The sample Compose file accepts `NEW_API_IMAGE=ghcr.io/cengyj/new-api:v1.0.0-rc.52`; use this tag only after its publishing workflow completes successfully. Production deployments should use the verified digest recorded by the GHCR workflow. Preserve your existing production Compose settings when changing the image.
 >
 > `VERSION` records the merged upstream release. The GHCR workflow adds a `referral` suffix, source commit, and architecture to the application version so the customization remains identifiable. Release/latest aliases are published only after image verification, from the current head of the publishing branch. Updating these files affects future builds only; already published image digests retain their original version.
+>
+> This build retains transactional invitation recharge rebates, durable reward-transfer identities, payment recovery and strict callback validation, wallet/auth cache coordination, atomic payment settings, and account-aware frontend requests. The rc.52 integration includes the independent `pluginkit/` module, upstream authentication and relay fixes, model-square ordering, and cache-price display updates. Plugin API v1 documents now live in `pluginkit/`; the host, modules, and frontend must be built from the same source revision.
 
 > Upgrade all nodes sharing Redis together. They must retain the same effective `CRYPTO_SECRET` (which inherits `SESSION_SECRET` when unset); preserve these secrets on rollback too. Old and new versions do not reliably synchronize cache invalidations, so a mixed-version rolling upgrade is not verified. Back up SQLite with its online backup API, or stop writes and checkpoint before a consistent copy; copying a live database and its WAL files one by one is not an atomic backup. A rollback must preserve and reconcile payments, rebates, and transfers confirmed after the upgrade; switching source or image versions alone does not restore database or cache state.
 
@@ -287,7 +289,7 @@ Open [http://localhost:5173](http://localhost:5173); the development server prox
 | `relay/` | Upstream adapters and request routing |
 | `service/`, `model/` | Business logic and persistence |
 | [relaykit/](./relaykit/README.md) | Independently buildable Go module for protocol DTOs and conversions |
-| [plugins/tasks/](./plugins/tasks/) | JavaScript task plugins; see [Task Plugin API v1](./docs/plugin-api/v1.md) for authoring and host boundaries |
+| [plugins/tasks/](./plugins/tasks/) | JavaScript task plugins; see [Task Plugin API v1](./pluginkit/v1.md) for authoring and host boundaries |
 | `web/` | Web console; see [frontend conventions](./web/AGENTS.md) |
 | [electron/](./electron/README.md) | Desktop wrapper and packaging |
 

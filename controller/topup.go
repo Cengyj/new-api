@@ -186,6 +186,19 @@ func newEpayClient(config *epay.Config, address string) *epay.Client {
 	return client
 }
 
+func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) bool {
+	if client == nil || client.Config == nil {
+		return false
+	}
+	// Epay signs pid but the SDK does not bind it to this client. Require
+	// the configured merchant in both MD5 and RSA callbacks, including replays.
+	expectedPID := client.Config.PartnerID
+	if strings.TrimSpace(expectedPID) == "" {
+		return false
+	}
+	return params["pid"] == expectedPID
+}
+
 // walletTopUpPricing freezes conversion and pricing together, before any user
 // lookup or capacity check can overlap publication of another configuration.
 type walletTopUpPricing struct {
@@ -656,9 +669,7 @@ func EpayNotify(c *gin.Context) {
 		}
 		return
 	}
-	// Epay signs pid but the SDK does not bind it to this client. The v1
-	// notification contract requires the merchant ID even for legacy orders.
-	if params["pid"] != client.Config.PartnerID {
+	if !epayCallbackPartnerMatches(client, params) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook merchant mismatch trade_no=%s client_ip=%s", verifyInfo.ServiceTradeNo, c.ClientIP()))
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
