@@ -69,7 +69,12 @@ var communityInstallReports sync.WaitGroup
 // reportCommunityPluginInstall sends one install count in the background.
 // Failures are ignored: the count never affects the install.
 func reportCommunityPluginInstall(key, version string) {
+	done, err := common.BusinessWork.BeginContinuation()
+	if err != nil {
+		return
+	}
 	communityInstallReports.Go(func() {
+		defer done()
 		gateway, err := model.GetTaskPluginGatewayID()
 		if err != nil || gateway == "" {
 			return
@@ -430,7 +435,7 @@ func GetTaskPluginRuntime(c *gin.Context) {
 		LastRebuild:      lastRebuild,
 		PluginErrors:     pluginErrors,
 	}
-	databaseSnapshot, err := model.GetTaskPluginSyncSnapshot()
+	databaseSnapshot, err := model.GetTaskPluginSyncSnapshotContext(c.Request.Context())
 	if err != nil {
 		status.DatabaseError = "database snapshot unavailable"
 	} else {
@@ -1052,7 +1057,7 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 	started := time.Now()
 	taskPluginSyncState.Lock()
 	defer taskPluginSyncState.Unlock()
-	databaseSnapshot, err := model.GetTaskPluginSyncSnapshot()
+	databaseSnapshot, err := model.GetTaskPluginSyncSnapshotContext(ctx)
 	if err != nil {
 		syncErr := fmt.Errorf("sync task plugins: %w", err)
 		taskPluginSyncState.lastRebuild = taskPluginRebuildOutcome{
@@ -1105,7 +1110,7 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 			plugin.Version,
 		)
 		var compiled *jsplugin.LoadedPlugin
-		source, compileErr := model.GetTaskPluginSource(plugin.Id)
+		source, compileErr := model.GetTaskPluginSourceContext(ctx, plugin.Id)
 		if compileErr != nil {
 			compileErr = fmt.Errorf("load source: %w", compileErr)
 		} else {
@@ -1220,6 +1225,6 @@ func SyncTaskPluginsOnce() {
 // for changes that did not bump the plugins sync topic.
 func SyncTaskPlugins() {
 	for range time.NewTicker(30 * time.Second).C {
-		SyncTaskPluginsOnce()
+		common.RunBackgroundWork(SyncTaskPluginsOnce)
 	}
 }

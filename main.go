@@ -5,13 +5,16 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,6 +35,7 @@ import (
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/service/databasebackup"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -48,7 +52,84 @@ var buildFS embed.FS
 //go:embed web/dist/index.html
 var indexPage []byte
 
+var databaseBackupLifecycle *service.DatabaseRestoreLifecycle
+var databaseBackupManager *databasebackup.Manager
+var gatewayServer *http.Server
+var gatewayRouter atomic.Pointer[gin.Engine]
+var backupRuntimeContext context.Context
+var stopBackupRuntime context.CancelFunc
+
+// The coordination listener is available before recovery opens the main DB.
+// Only independently authenticated control endpoints and embedded frontend
+// files are reachable until normal initialization publishes the full router.
+func startGatewayControlListener() error {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = strconv.Itoa(*common.Port)
+	}
+	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("HOST"), port))
+	if err != nil {
+		return err
+	}
+	progress := gin.New()
+	if err := middleware.ConfigureTrustedProxies(progress); err != nil {
+		_ = listener.Close()
+		return err
+	}
+	progress.Use(middleware.PanicRecover())
+	router.SetDatabaseRestoreStatusRoute(progress)
+	frontendFS, err := fs.Sub(buildFS, "web/dist")
+	if err != nil {
+		_ = listener.Close()
+		return err
+	}
+	files := http.FileServer(http.FS(frontendFS))
+	gatewayServer = &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/internal/database-backup/nodes/heartbeat" {
+			if databaseBackupLifecycle == nil {
+				http.Error(w, "backup coordination unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			databaseBackupLifecycle.ServeHeartbeat(w, r)
+			return
+		}
+		if active := gatewayRouter.Load(); active != nil {
+			active.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/database-backup/restore-status/") {
+			progress.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			name := strings.TrimPrefix(r.URL.Path, "/")
+			if entry, statErr := fs.Stat(frontendFS, name); statErr == nil && entry.Mode().IsRegular() {
+				files.ServeHTTP(w, r)
+				return
+			}
+			if strings.HasPrefix(r.URL.Path, "/database-backup/restore/") {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = w.Write(indexPage)
+				return
+			}
+		}
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "Database restoration or initialization is in progress", http.StatusServiceUnavailable)
+	})}
+	go func() {
+		if err := gatewayServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			common.SysError(common.LogText("gateway listener failed: %s", err))
+		}
+	}()
+	return nil
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "backup" {
+		_ = godotenv.Load(".env")
+		os.Exit(service.RunBackupCoordinationCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "plugin" {
 		os.Exit(jsplugin.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -63,7 +144,6 @@ func main() {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
 	}
-
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
 		gin.SetMode(gin.ReleaseMode)
@@ -75,6 +155,15 @@ func main() {
 	kitutil.Debug.Store(common.DebugEnabled)
 
 	defer func() {
+		if stopBackupRuntime != nil {
+			stopBackupRuntime()
+		}
+		if databaseBackupManager != nil {
+			_ = databaseBackupManager.Close()
+		}
+		if databaseBackupLifecycle != nil {
+			_ = databaseBackupLifecycle.Close()
+		}
 		err := model.CloseDB()
 		if err != nil {
 			common.FatalLog(common.LogText("failed to close database: %s", err.Error()))
@@ -115,6 +204,9 @@ func main() {
 	// The first plugin sync finishes before the server accepts requests, so no
 	// request runs without the uploaded plugins.
 	controller.SyncTaskPluginsOnce()
+	if databaseBackupLifecycle != nil {
+		databaseBackupLifecycle.ReloadPlugins = controller.SyncTaskPluginsOnceContext
+	}
 
 	// Every node reloads a topic within seconds of a write to it on any node.
 	// The periodic reloads below stay for writes that do not bump a topic.
@@ -218,6 +310,22 @@ func main() {
 		return
 	}
 	server.Use(middleware.PanicRecover())
+	server.Use(middleware.Maintenance(func(c *gin.Context) bool {
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+			return false
+		}
+		if c.FullPath() == "/api/database-backup/restore-status/:id" {
+			return true
+		}
+		if c.FullPath() != "" {
+			return false
+		}
+		if strings.HasPrefix(c.Request.URL.Path, "/database-backup/restore/") {
+			return true
+		}
+		info, err := fs.Stat(buildFS, "web/dist/"+strings.TrimPrefix(c.Request.URL.Path, "/"))
+		return err == nil && info.Mode().IsRegular()
+	}))
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
 	server.Use(middleware.RequestId())
@@ -237,16 +345,14 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
-	srv := &http.Server{
-		Addr:    net.JoinHostPort(host, port),
-		Handler: server,
+	if databaseBackupLifecycle != nil {
+		databaseBackupLifecycle.MarkStarted()
+		databaseBackupLifecycle.Start(backupRuntimeContext)
 	}
-
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
-		}
-	}()
+	if databaseBackupManager != nil {
+		databaseBackupManager.Start(backupRuntimeContext)
+	}
+	gatewayRouter.Store(server)
 
 	time.Sleep(100 * time.Millisecond)
 
@@ -261,7 +367,7 @@ func main() {
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
+	if err := gatewayServer.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
@@ -334,10 +440,70 @@ func InitResources() error {
 
 	service.InitHttpClient()
 
-	// Initialize SQL Database
-	err = model.InitDB()
+	backupDirectory := os.Getenv("DATABASE_BACKUP_DIR")
+	if backupDirectory == "" {
+		backupDirectory = "backups"
+	}
+	backupDirectory, err = filepath.Abs(backupDirectory)
 	if err != nil {
+		return err
+	}
+	backupStateExists := os.Getenv("BACKUP_CONTROL_URL") != ""
+	for _, name := range []string{"coordination/node.json", "coordination/members.json", "control/state.sqlite"} {
+		if _, statErr := os.Lstat(filepath.Join(backupDirectory, name)); !errors.Is(statErr, os.ErrNotExist) {
+			backupStateExists = true
+		}
+	}
+	databaseBackupLifecycle, err = service.NewDatabaseRestoreLifecycle(filepath.Join(backupDirectory, "coordination"))
+	if err != nil {
+		if backupStateExists {
+			return err
+		}
+		common.SysError(common.LogText("database backups are unavailable: %s", err))
+	}
+	backupRuntimeContext, stopBackupRuntime = context.WithCancel(context.Background())
+	if err = startGatewayControlListener(); err != nil {
+		return err
+	}
+	if databaseBackupLifecycle != nil {
+		if err = databaseBackupLifecycle.BeforeDatabaseStartup(backupRuntimeContext); err != nil {
+			return err
+		}
+	}
+	// Recovery can invalidate Redis generations before options and auth caches
+	// exist. Initializing the client here keeps subsequent startup loads current.
+	if err = common.InitRedisClient(); err != nil {
+		return err
+	}
+
+	// The control store owns crash recovery. Opening the pool must not migrate
+	// the target before that store and the coordination fence have been checked.
+	if err = model.OpenMainDatabase(); err != nil {
 		common.FatalLog(common.LogText("failed to initialize database: %s", err.Error()))
+		return err
+	}
+	if databaseBackupLifecycle != nil && databaseBackupLifecycle.IsExecutor() {
+		databaseBackupManager, err = databasebackup.NewManager(backupDirectory, databasebackup.NewEngine(), databaseBackupLifecycle)
+		if err != nil {
+			if backupStateExists {
+				recoveryRequired, inspectErr := databasebackup.InspectRecoveryRequired(backupDirectory)
+				if inspectErr != nil || recoveryRequired || common.BusinessWork.Status().Phase != common.MaintenanceOpen {
+					return err
+				}
+			}
+			common.SysError(common.LogText("database backups are unavailable: %s", err))
+		}
+		if databaseBackupManager != nil {
+			controller.SetDatabaseBackupManager(databaseBackupManager)
+			if err = databaseBackupManager.Recover(backupRuntimeContext); err != nil {
+				return err
+			}
+		}
+	}
+	if common.BusinessWork.Status().Phase != common.MaintenanceOpen {
+		return errors.New("database recovery has not released its write fence")
+	}
+	if err = model.InitializeMainDatabaseSchema(); err != nil {
 		return err
 	}
 	// Before the loads below: a write made while they run is reloaded later.
@@ -377,12 +543,6 @@ func InitResources() error {
 
 	// Initialize SQL Database
 	err = model.InitLogDB()
-	if err != nil {
-		return err
-	}
-
-	// Initialize Redis
-	err = common.InitRedisClient()
 	if err != nil {
 		return err
 	}

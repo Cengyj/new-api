@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -31,6 +32,7 @@ type Option struct {
 // Keep this process's payment configuration in the same order as its durable
 // saves and reloads. Sync tasks and periodic reloads use the same path.
 var walletPaymentOptionMutex sync.Mutex
+var initialOptionDefaults map[string]string
 
 var walletPaymentOptionKeys = []string{
 	"TopupGroupRatio", "Price", "StripeUnitPrice", "WaffoUnitPrice",
@@ -217,6 +219,9 @@ func InitOptionMap() error {
 	// 自动添加所有注册的模型配置
 	modelConfigs := config.GlobalConfig.ExportAllConfigs()
 	maps.Copy(common.OptionMap, modelConfigs)
+	if initialOptionDefaults == nil {
+		initialOptionDefaults = maps.Clone(common.OptionMap)
+	}
 
 	common.OptionMapRWMutex.Unlock()
 	if err := LoadOptionsFromDatabase(); err != nil {
@@ -229,6 +234,14 @@ func InitOptionMap() error {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	return loadOptionsFromDatabase(context.Background(), false)
+}
+
+func ReloadOptionsAfterRestore(ctx context.Context) error {
+	return loadOptionsFromDatabase(ctx, true)
+}
+
+func loadOptionsFromDatabase(ctx context.Context, reset bool) error {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
@@ -239,9 +252,17 @@ func LoadOptionsFromDatabase() error {
 	// reading too, so this reload cannot publish prices older than a local save.
 	modelPricingMutationMu.Lock()
 	defer modelPricingMutationMu.Unlock()
-	options, err := AllOption()
+	var options []*Option
+	err := DB.WithContext(ctx).Find(&options).Error
 	if err != nil {
 		return err
+	}
+	if reset {
+		defaults := make([]*Option, 0, len(initialOptionDefaults)+len(options))
+		for key, value := range initialOptionDefaults {
+			defaults = append(defaults, &Option{Key: key, Value: value})
+		}
+		options = append(defaults, options...)
 	}
 	// Validate every persisted wallet value before publishing any of them.
 	// Invalid rows leave the last usable configuration active and make node sync retry.
@@ -307,9 +328,11 @@ func SyncOptions(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog(common.LogText("syncing options from database"))
-		if err := LoadOptionsFromDatabase(); err != nil {
-			common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
-		}
+		common.RunBackgroundWork(func() {
+			if err := LoadOptionsFromDatabase(); err != nil {
+				common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
+			}
+		})
 	}
 }
 

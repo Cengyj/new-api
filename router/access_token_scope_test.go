@@ -53,6 +53,9 @@ import (
 // accessTokenExemptRoutes are /api routes that never reach dashboard
 // authentication, so a personal access token has no rule to satisfy there.
 var accessTokenExemptRoutes = []string{
+	// Independent single-operation cookie remains valid after restore revokes
+	// the main-database session; neither JWT nor PAT authenticates this route.
+	"GET /api/database-backup/restore-status/:id",
 	// Anonymous pages and setup.
 	"GET /api/setup",
 	"POST /api/setup",
@@ -128,6 +131,34 @@ func newAccessTokenScopeTestEngine(t *testing.T, setup ...func(*gin.Engine)) *gi
 		SetTaskRouter(engine)
 	})
 	return engine
+}
+
+func TestRestoreProgressKeepsIndependentAuthorizationAndNoStoreDuringStartup(t *testing.T) {
+	enabled, limit := common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum
+	t.Cleanup(func() { common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum = enabled, limit })
+	t.Setenv("BACKUP_CONTROL_URL", "")
+	common.GlobalApiRateLimitEnable = false
+	progress := gin.New()
+	SetDatabaseRestoreStatusRoute(progress)
+	req := httptest.NewRequest(http.MethodGet, "/api/database-backup/restore-status/example", nil)
+	unauthorized := httptest.NewRecorder()
+	progress.ServeHTTP(unauthorized, req)
+	assert.Equal(t, http.StatusUnauthorized, unauthorized.Code)
+	assert.Contains(t, unauthorized.Header().Get("Cache-Control"), "no-store")
+
+	req.AddCookie(&http.Cookie{Name: "backup_restore_progress", Value: strings.Repeat("a", 64)})
+	unavailable := httptest.NewRecorder()
+	progress.ServeHTTP(unavailable, req)
+	assert.Equal(t, http.StatusServiceUnavailable, unavailable.Code, "a starting executor can be polled again")
+	assert.Contains(t, unavailable.Header().Get("Cache-Control"), "no-store")
+
+	common.GlobalApiRateLimitEnable, common.GlobalApiRateLimitNum = true, 0
+	limited := gin.New()
+	SetDatabaseRestoreStatusRoute(limited)
+	rejected := httptest.NewRecorder()
+	limited.ServeHTTP(rejected, req)
+	assert.Equal(t, http.StatusTooManyRequests, rejected.Code)
+	assert.Contains(t, rejected.Header().Get("Cache-Control"), "no-store")
 }
 
 func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {

@@ -19,6 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 // Maps backend system task type constants to i18n source keys. Unknown/future
 // types fall back to their raw identifier so the panel never shows blank.
 export const SYSTEM_TASK_TYPE_LABEL: Record<string, string> = {
+  database_backup: 'Database backup',
+  database_restore: 'Database restore',
+  database_cleanup: 'Backup expiration cleanup',
+  database_inventory: 'Backup inventory refresh',
+  database_restore_preflight: 'Restore preflight',
+  database_local_repair: 'Local backup repair',
+  database_local_reupload: 'Local backup re-upload',
   log_cleanup: 'Log cleanup',
   channel_test: 'Batch channel test',
   channel_balance: 'Batch balance update',
@@ -33,4 +40,27 @@ export const SYSTEM_TASK_TYPE_LABEL: Record<string, string> = {
   sync_oauth_providers: 'Login provider sync',
   sync_models: 'Model sync',
   sync_subscription_plans: 'Subscription plan sync',
+}
+
+export const DATABASE_BACKUP_PHASE_LABEL: Record<string, string> = {
+  queued: 'Queued',
+  preflight: 'Checking backup requirements',
+  exporting: 'Exporting a consistent snapshot',
+  capacity: 'Checking R2 capacity',
+  uploading: 'Uploading backup',
+  verifying: 'Verifying remote content',
+  local_copy: 'Updating the local copy',
+  listing: 'Discovering backups',
+  cleaning: 'Removing expired backups',
+  downloading: 'Downloading and verifying backup',
+  awaiting_confirmation: 'Ready for restore confirmation',
+  draining: 'Waiting for database writes to finish',
+  rollback_point: 'Creating the rollback point',
+  restoring: 'Restoring the database',
+  validating: 'Validating restored data',
+  refreshing: 'Refreshing connections and caches',
+  committed: 'Restore committed',
+  rolling_back: 'Rolling back the interrupted restore',
+  completed: 'Completed',
+  failed: 'Failed',
 }

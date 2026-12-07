@@ -24,6 +24,12 @@ var verificationMap map[string]verificationValue
 var verificationMapMaxSize = 10
 var VerificationValidMinutes = 10
 
+func ClearVerificationCodesAfterRestore() {
+	verificationMutex.Lock()
+	defer verificationMutex.Unlock()
+	clear(verificationMap)
+}
+
 func GenerateVerificationCode(length int) string {
 	code := uuid.New().String()
 	code = strings.Replace(code, "-", "", -1)

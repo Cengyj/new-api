@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"sync"
@@ -110,9 +111,14 @@ func IsCustomProvider(name string) bool {
 // failed read keeps the current ones. A provider whose slug a built-in takes
 // is skipped and logged; it does not fail the load.
 func LoadCustomProviders() error {
+	return LoadCustomProvidersContext(context.Background())
+}
+
+func LoadCustomProvidersContext(ctx context.Context) error {
 	customProviderLoadMu.Lock()
 	defer customProviderLoadMu.Unlock()
-	customProviders, err := model.GetAllCustomOAuthProviders()
+	var customProviders []*model.CustomOAuthProvider
+	err := model.DB.WithContext(ctx).Order("id").Find(&customProviders).Error
 	if err != nil {
 		common.SysError(common.LogText("Failed to load custom OAuth providers: %s", err.Error()))
 		return err

@@ -71,12 +71,12 @@ type SystemInstanceStorageMetrics struct {
 func StartSystemInstanceReporter() {
 	systemInstanceReporterOnce.Do(func() {
 		gopool.Go(func() {
-			reportSystemInstanceWithLog()
+			common.RunBackgroundWork(reportSystemInstanceWithLog)
 
 			ticker := time.NewTicker(systemInstanceReportInterval)
 			defer ticker.Stop()
 			for range ticker.C {
-				reportSystemInstanceWithLog()
+				common.RunBackgroundWork(reportSystemInstanceWithLog)
 			}
 		})
 	})

@@ -1,11 +1,14 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -46,7 +49,7 @@ func UpdateQuotaData() {
 	for {
 		if common.DataExportEnabled {
 			common.SysLog(common.LogText("updating dashboard data..."))
-			SaveQuotaDataCache()
+			common.RunBackgroundWork(SaveQuotaDataCache)
 		}
 		time.Sleep(time.Duration(common.DataExportInterval) * time.Minute)
 	}
@@ -54,6 +57,9 @@ func UpdateQuotaData() {
 
 var CacheQuotaData = make(map[string]*QuotaData)
 var CacheQuotaDataLock = sync.Mutex{}
+var quotaDataFlushMu sync.Mutex
+var quotaDataFlushID string
+var quotaDataFlushPending map[string]*QuotaData
 
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
@@ -106,46 +112,62 @@ func LogQuotaData(params QuotaDataLogParams) {
 }
 
 func SaveQuotaDataCache() {
-	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
-	// 如果缓存中有数据，就保存到数据库中
-	// 1. 先查询数据库中是否有数据
-	// 2. 如果有数据，就更新数据
-	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
-		}
+	if err := FlushQuotaDataCache(context.Background()); err != nil {
+		common.SysError(common.LogText("failed to flush dashboard data: %s", err))
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
-	common.SysLog(common.LogText("saved dashboard data, %d records", size))
 }
 
-func increaseQuotaData(quotaData *QuotaData) {
-	err := DB.Table("quota_data").
-		Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-			quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-		Updates(map[string]any{
-			"count":                 gorm.Expr("count + ?", quotaData.Count),
-			"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
-			"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
-			"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
-			"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-		}).Error
-	if err != nil {
-		common.SysLog(common.LogText("increaseQuotaData error: %s", err))
+func FlushQuotaDataCache(ctx context.Context) error {
+	quotaDataFlushMu.Lock()
+	defer quotaDataFlushMu.Unlock()
+	for range 2 {
+		if quotaDataFlushPending == nil {
+			CacheQuotaDataLock.Lock()
+			if len(CacheQuotaData) == 0 {
+				CacheQuotaDataLock.Unlock()
+				return nil
+			}
+			quotaDataFlushPending, CacheQuotaData = CacheQuotaData, make(map[string]*QuotaData)
+			CacheQuotaDataLock.Unlock()
+			quotaDataFlushID = uuid.NewString()
+		}
+		err := CommitBufferedWrites(ctx, quotaDataFlushID, func(tx *gorm.DB) error {
+			for _, data := range quotaDataFlushPending {
+				var existing QuotaData
+				query := tx.Model(&QuotaData{}).Where("user_id = ? AND username = ? AND model_name = ? AND created_at = ? AND use_group = ? AND token_id = ? AND channel_id = ? AND node_name = ?",
+					data.UserID, data.Username, data.ModelName, data.CreatedAt, data.UseGroup, data.TokenID, data.ChannelID, data.NodeName)
+				err := lockForUpdate(query).First(&existing).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					copy := *data
+					copy.Id = 0
+					if err := tx.Create(&copy).Error; err != nil {
+						return err
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if err := tx.Model(&QuotaData{}).Where("id = ?", existing.Id).Updates(map[string]any{
+					"count":                 gorm.Expr("count + ?", data.Count),
+					"quota":                 gorm.Expr("quota + ?", data.Quota),
+					"token_used":            gorm.Expr("token_used + ?", data.TokenUsed),
+					"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", data.CacheReadTokens),
+					"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", data.CacheCreationTokens),
+				}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		id := quotaDataFlushID
+		quotaDataFlushID, quotaDataFlushPending = "", nil
+		AcknowledgeBufferedWrites(ctx, id)
 	}
+	return nil
 }
 
 func GetQuotaDataByUsername(username string, startTime int64, endTime int64) (quotaData []*QuotaData, err error) {

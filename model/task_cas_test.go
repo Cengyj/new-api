@@ -52,6 +52,7 @@ func TestMain(m *testing.M) {
 		&Log{},
 		&Channel{},
 		&QuotaData{},
+		&BufferedWriteReceipt{},
 		&Ability{},
 		&TopUp{},
 		&Option{},

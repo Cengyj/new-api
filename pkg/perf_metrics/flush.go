@@ -1,13 +1,21 @@
 package perfmetrics
 
 import (
+	"context"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
+
+var metricFlushMu sync.Mutex
+var metricFlushID string
+var metricFlushPending []*model.PerfMetric
 
 func flushLoop() {
 	for {
@@ -17,47 +25,86 @@ func flushLoop() {
 		if !setting.Enabled {
 			continue
 		}
-		flushCompletedBuckets()
-		cleanupExpiredMetrics(setting.RetentionDays)
+		common.RunBackgroundWork(func() {
+			flushCompletedBuckets()
+			cleanupExpiredMetrics(setting.RetentionDays)
+		})
 	}
 }
 
 func flushCompletedBuckets() {
+	if err := flushMetricBuckets(context.Background(), false); err != nil {
+		common.SysError(common.LogText("failed to flush performance metrics: %s", err))
+	}
+}
+
+func FlushForMaintenance(ctx context.Context) error {
+	return flushMetricBuckets(ctx, true)
+}
+
+func ResetAfterRestore() {
+	metricFlushMu.Lock()
+	defer metricFlushMu.Unlock()
+	hotBuckets.Clear()
+}
+
+func flushMetricBuckets(ctx context.Context, includeCurrent bool) error {
+	metricFlushMu.Lock()
+	defer metricFlushMu.Unlock()
 	currentBucket := bucketStart(time.Now().Unix())
-	hotBuckets.Range(func(key, value any) bool {
-		k := key.(bucketKey)
-		if k.bucketTs >= currentBucket {
-			return true
-		}
+	for range 2 {
+		if len(metricFlushPending) == 0 {
+			hotBuckets.Range(func(key, value any) bool {
+				k := key.(bucketKey)
+				if !includeCurrent && k.bucketTs >= currentBucket {
+					return true
+				}
 
-		bucket := value.(*atomicBucket)
-		drained := bucket.drain()
-		if drained.requestCount == 0 {
-			deleteOldEmptyBucket(k, key)
-			return true
-		}
+				bucket := value.(*atomicBucket)
+				drained := bucket.drain()
+				if drained.requestCount == 0 {
+					deleteOldEmptyBucket(k, key)
+					return true
+				}
 
-		err := model.UpsertPerfMetric(&model.PerfMetric{
-			ModelName:      k.model,
-			Group:          k.group,
-			BucketTs:       k.bucketTs,
-			RequestCount:   drained.requestCount,
-			SuccessCount:   drained.successCount,
-			TotalLatencyMs: drained.totalLatencyMs,
-			TtftSumMs:      drained.ttftSumMs,
-			TtftCount:      drained.ttftCount,
-			OutputTokens:   drained.outputTokens,
-			GenerationMs:   drained.generationMs,
+				metricFlushPending = append(metricFlushPending, &model.PerfMetric{
+					ModelName:      k.model,
+					Group:          k.group,
+					BucketTs:       k.bucketTs,
+					RequestCount:   drained.requestCount,
+					SuccessCount:   drained.successCount,
+					TotalLatencyMs: drained.totalLatencyMs,
+					TtftSumMs:      drained.ttftSumMs,
+					TtftCount:      drained.ttftCount,
+					OutputTokens:   drained.outputTokens,
+					GenerationMs:   drained.generationMs,
+				})
+
+				deleteOldEmptyBucket(k, key)
+				return true
+			})
+			if len(metricFlushPending) == 0 {
+				return nil
+			}
+			metricFlushID = uuid.NewString()
+		}
+		err := model.CommitBufferedWrites(ctx, metricFlushID, func(tx *gorm.DB) error {
+			for _, metric := range metricFlushPending {
+				copy := *metric
+				if err := model.UpsertPerfMetricTx(tx, &copy); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 		if err != nil {
-			bucket.addCounters(drained)
-			common.SysError(common.LogText("failed to flush perf metric bucket model=%s group=%s bucket=%d: %s", k.model, k.group, k.bucketTs, err.Error()))
-			return true
+			return err
 		}
-
-		deleteOldEmptyBucket(k, key)
-		return true
-	})
+		id := metricFlushID
+		metricFlushPending, metricFlushID = nil, ""
+		model.AcknowledgeBufferedWrites(ctx, id)
+	}
+	return nil
 }
 
 func deleteOldEmptyBucket(k bucketKey, rawKey any) {

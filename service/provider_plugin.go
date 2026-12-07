@@ -473,7 +473,7 @@ func StartPluginCredentialRefreshTask() {
 			ticker := time.NewTicker(pluginCredentialScanInterval)
 			defer ticker.Stop()
 			for range ticker.C {
-				RefreshExpiringPluginCredentials(time.Now())
+				common.RunBackgroundWork(func() { RefreshExpiringPluginCredentials(time.Now()) })
 			}
 		})
 	})
@@ -555,7 +555,7 @@ func revokePluginCredentialData(pluginKey, baseURL, proxy string, channelID int,
 		return
 	}
 	config := plugin.ChannelConfigFor(storedConfig)
-	gopool.Go(func() {
+	common.GoBusinessWork(func() {
 		for _, credential := range credentials {
 			ctx, cancel := context.WithTimeout(context.Background(), pluginCredentialHookTimeout)
 			err := plugin.CallRevoke(PluginCredentialHookContext(ctx, plugin, baseURL, proxy), jsplugin.CredentialContext{BaseURL: baseURL, Credential: credential, Config: config})

@@ -113,9 +113,9 @@ func userCheckinWithTransaction(checkin *Checkin, userId int, quotaAwarded int) 
 	}
 
 	// 事务成功后，异步更新缓存
-	go func() {
+	common.GoBusinessWork(func() {
 		_ = cacheIncrUserQuota(userId, int64(quotaAwarded))
-	}()
+	})
 
 	return checkin, nil
 }

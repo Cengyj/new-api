@@ -105,6 +105,47 @@ describe('server error message mapping', () => {
     ).toBe('Channel 7 does not exist')
   })
 
+  test('translates the database operation while preserving its safe diagnostic code', async () => {
+    i18next.addResourceBundle('zhTW', 'translation', {
+      '{{operation}} (database code: {{code}})':
+        '{{operation}}（資料庫代碼：{{code}}）',
+      'Database detection failed': '資料庫偵測失敗',
+    })
+    await i18next.changeLanguage('zhTW')
+    try {
+      expect(
+        getServerErrorMessage({
+          message_key: '{{operation}} (database code: {{code}})',
+          message_params: {
+            operation: 'Database detection failed',
+            code: '42501',
+          },
+        })
+      ).toBe('資料庫偵測失敗（資料庫代碼：42501）')
+    } finally {
+      await i18next.changeLanguage('en')
+    }
+  })
+
+  test('translates the nested R2 test cleanup failure reason', async () => {
+    i18next.addResourceBundle('zhCN', 'translation', {
+      'R2 test object cleanup failed: {{reason}}':
+        'R2 测试对象清理失败：{{reason}}',
+      'Cannot reach the R2 endpoint': '无法连接 R2 端点',
+    })
+    await i18next.changeLanguage('zhCN')
+    try {
+      expect(
+        getServerErrorMessage({
+          message_key: 'R2 test object cleanup failed: {{reason}}',
+          message_params: { reason: 'Cannot reach the R2 endpoint' },
+        })
+      ).toBe('R2 测试对象清理失败：无法连接 R2 端点')
+    } finally {
+      await i18next.changeLanguage('en')
+    }
+  })
+
   test('translates a backend source key and leaves upstream text as written', async () => {
     i18next.addResourceBundle('zhCN', 'translation', {
       'Task timed out': '任务超时',

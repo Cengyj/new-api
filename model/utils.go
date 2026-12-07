@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"math"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -23,6 +25,9 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
+var batchFlushMu sync.Mutex
+var batchFlushID string
+var batchFlushStores []map[int]int
 
 func init() {
 	for range BatchUpdateTypeCount {
@@ -35,7 +40,7 @@ func InitBatchUpdater() {
 	gopool.Go(func() {
 		for {
 			time.Sleep(time.Duration(common.BatchUpdateInterval) * time.Second)
-			batchUpdate()
+			common.RunBackgroundWork(batchUpdate)
 		}
 	})
 }
@@ -62,66 +67,71 @@ func addNewRecord(type_ int, id int, value int) {
 }
 
 func batchUpdate() {
-	// check if there's any data to update
-	hasData := false
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-		if len(batchUpdateStores[i]) > 0 {
-			hasData = true
-			batchUpdateLocks[i].Unlock()
-			break
-		}
-		batchUpdateLocks[i].Unlock()
+	if err := FlushBatchUpdates(context.Background()); err != nil {
+		common.SysError(common.LogText("failed to flush batched database writes: %s", err))
 	}
+}
 
-	if !hasData {
-		return
-	}
-
-	common.SysLog(common.LogText("batch update started"))
-	stores := make([]map[int]int, BatchUpdateTypeCount)
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-		stores[i] = batchUpdateStores[i]
-		batchUpdateStores[i] = make(map[int]int)
-		batchUpdateLocks[i].Unlock()
-	}
-
-	for i, store := range stores {
-		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeUsedQuota || i == BatchUpdateTypeRequestCount {
-			continue
-		}
-		for key, value := range store {
-			switch i {
-			case BatchUpdateTypeTokenQuota:
-				err := increaseTokenQuota(key, value)
-				if err != nil {
-					common.SysLog(common.LogText("failed to batch update token quota: %s", err.Error()))
-				}
-			case BatchUpdateTypeChannelUsedQuota:
-				updateChannelUsedQuota(key, value)
+// FlushBatchUpdates retains an unsuccessful batch and its receipt ID. New
+// requests accumulate separately; restoration calls this only after draining.
+func FlushBatchUpdates(ctx context.Context) error {
+	batchFlushMu.Lock()
+	defer batchFlushMu.Unlock()
+	for range 2 {
+		if batchFlushStores == nil {
+			stores := make([]map[int]int, BatchUpdateTypeCount)
+			hasData := false
+			for i := range BatchUpdateTypeCount {
+				batchUpdateLocks[i].Lock()
+				stores[i], batchUpdateStores[i] = batchUpdateStores[i], make(map[int]int)
+				hasData = hasData || len(stores[i]) > 0
+				batchUpdateLocks[i].Unlock()
 			}
+			if !hasData {
+				return nil
+			}
+			batchFlushStores, batchFlushID = stores, uuid.NewString()
 		}
+		err := CommitBufferedWrites(ctx, batchFlushID, func(tx *gorm.DB) error {
+			for id, quota := range batchFlushStores[BatchUpdateTypeTokenQuota] {
+				if err := tx.Model(&Token{}).Where("id = ?", id).Updates(map[string]any{
+					"remain_quota":  gorm.Expr("remain_quota + ?", quota),
+					"used_quota":    gorm.Expr("used_quota - ?", quota),
+					"accessed_time": common.GetTimestamp(),
+				}).Error; err != nil {
+					return err
+				}
+			}
+			for id, quota := range batchFlushStores[BatchUpdateTypeChannelUsedQuota] {
+				if err := tx.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error; err != nil {
+					return err
+				}
+			}
+			userIDs := make(map[int]struct{})
+			for _, kind := range []int{BatchUpdateTypeUserQuota, BatchUpdateTypeUsedQuota, BatchUpdateTypeRequestCount} {
+				for id := range batchFlushStores[kind] {
+					userIDs[id] = struct{}{}
+				}
+			}
+			for id := range userIDs {
+				if err := tx.Model(&User{}).Where("id = ?", id).Updates(map[string]any{
+					"quota":         gorm.Expr("quota + ?", batchFlushStores[BatchUpdateTypeUserQuota][id]),
+					"used_quota":    gorm.Expr("used_quota + ?", batchFlushStores[BatchUpdateTypeUsedQuota][id]),
+					"request_count": gorm.Expr("request_count + ?", batchFlushStores[BatchUpdateTypeRequestCount][id]),
+				}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		id := batchFlushID
+		batchFlushStores, batchFlushID = nil, ""
+		AcknowledgeBufferedWrites(ctx, id)
 	}
-
-	userQuotaStore := stores[BatchUpdateTypeUserQuota]
-	usedQuotaStore := stores[BatchUpdateTypeUsedQuota]
-	requestCountStore := stores[BatchUpdateTypeRequestCount]
-
-	userIDs := make(map[int]struct{}, len(userQuotaStore)+len(usedQuotaStore)+len(requestCountStore))
-	for key := range userQuotaStore {
-		userIDs[key] = struct{}{}
-	}
-	for key := range usedQuotaStore {
-		userIDs[key] = struct{}{}
-	}
-	for key := range requestCountStore {
-		userIDs[key] = struct{}{}
-	}
-	for key := range userIDs {
-		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key])
-	}
-	common.SysLog(common.LogText("batch update finished"))
+	return nil
 }
 
 func RecordExist(err error) (bool, error) {

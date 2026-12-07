@@ -47,7 +47,9 @@ func AcquireLogExportLock(userId int) (release func(), ok bool, err error) {
 	}
 
 	stop := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		ticker := time.NewTicker(logExportLockTTL / 3)
 		defer ticker.Stop()
 		for {
@@ -61,6 +63,7 @@ func AcquireLogExportLock(userId int) (release func(), ok bool, err error) {
 	}()
 	return func() {
 		close(stop)
+		<-stopped
 		common.RDB.Eval(ctx, logExportLockReleaseScript, []string{key}, owner)
 	}, true, nil
 }

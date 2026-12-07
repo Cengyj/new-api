@@ -120,11 +120,17 @@ func (s *pluginScheduler) scan(channels []*model.Channel, now time.Time) {
 			}
 			select {
 			case s.slots <- struct{}{}:
+				finish, err := common.BusinessWork.BeginContinuation()
+				if err != nil {
+					<-s.slots
+					continue
+				}
 				entry.running = true
 				if reason == "disabled" {
 					entry.disabledPending, entry.lastDisabled = false, now
 				}
 				s.workers.Go(func() {
+					defer finish()
 					s.run(channel, plugin, key, entry, line, reason)
 				})
 			default:
@@ -181,11 +187,16 @@ func (s *pluginScheduler) disabled(channel *model.Channel, usingKey string, now 
 	if entry.running || (!entry.lastDisabled.IsZero() && now.Sub(entry.lastDisabled) < time.Minute) {
 		return
 	}
+	finish, err := common.BusinessWork.BeginContinuation()
+	if err != nil {
+		return
+	}
 	entry.running, entry.lastDisabled, entry.disabledPending = true, now, false
 	if s.slots == nil {
 		s.slots = make(chan struct{}, 4)
 	}
 	s.workers.Go(func() {
+		defer finish()
 		// A disable returns immediately, including when all four slots are busy.
 		s.slots <- struct{}{}
 		s.run(channel, plugin, key, entry, line, "disabled")

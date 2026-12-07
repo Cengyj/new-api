@@ -22,6 +22,7 @@ import {
   createRootRouteWithContext,
   Outlet,
   redirect,
+  useLocation,
   useNavigate,
 } from '@tanstack/react-router'
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
@@ -34,6 +35,7 @@ import { saveAffiliateCode } from '@/features/auth/lib/storage'
 import { GeneralError } from '@/features/errors/general-error'
 import { NotFoundError } from '@/features/errors/not-found-error'
 import { getSetupStatus } from '@/features/setup/api'
+import { isDatabaseRestoreStatusPath } from '@/features/system-settings/database-backup/restore-route'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import {
   bootstrapAuthentication,
@@ -47,9 +49,11 @@ import { useAuthStore } from '@/stores/auth-store'
 function RootComponent() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const pathname = useLocation({ select: (location) => location.pathname })
+  const restoreStatusPage = isDatabaseRestoreStatusPath(pathname)
 
   // Load system configuration (logo, system name, etc.) from backend
-  useSystemConfig({ autoLoad: true })
+  useSystemConfig({ autoLoad: !restoreStatusPage })
 
   useEffect(() => {
     const aff = new URLSearchParams(window.location.search).get('aff')?.trim()
@@ -86,6 +90,7 @@ function RootComponent() {
 
         if (currentSID && event.sid === currentSID) {
           clearAuthenticatedClientState(queryClient, false)
+          if (isDatabaseRestoreStatusPath(window.location.pathname)) return
           // The authenticated layout may unmount a dirty form and its blocker.
           // A revoked session must always reach the sign-in page.
           void navigate({ to: '/sign-in', replace: true, ignoreBlocker: true })
@@ -123,6 +128,9 @@ export const Route = createRootRouteWithContext<{
     }
 
     const pathname = location?.pathname || ''
+    // This single-operation view uses its restricted HttpOnly receipt. Main-DB
+    // setup/session requests must not block progress during an actual restore.
+    if (isDatabaseRestoreStatusPath(pathname)) return
     const needsSetupCheck =
       !setupStatusChecked && !pathname.startsWith('/setup')
     const authBootstrap = bootstrapAuthentication()

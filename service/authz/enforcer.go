@@ -1,11 +1,13 @@
 package authz
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/casbin/casbin/v2"
 	casbinmodel "github.com/casbin/casbin/v2/model"
 	"gorm.io/gorm"
@@ -75,6 +77,17 @@ func ReloadPolicy() error {
 	return enforcer.LoadPolicy()
 }
 
+func ReloadPolicyAfterRestore(ctx context.Context) error {
+	enforcerMu.Lock()
+	defer enforcerMu.Unlock()
+	if enforcer == nil {
+		return fmt.Errorf("authz enforcer is not initialized")
+	}
+	enforcer.SetAdapter(newGormAdapter(model.DB.WithContext(ctx)))
+	defer enforcer.SetAdapter(newGormAdapter(model.DB))
+	return enforcer.LoadPolicy()
+}
+
 // StartPolicySync periodically reloads the authorization policy from the database.
 // The enforcer keeps an in-memory snapshot, and permission changes are written
 // straight to the DB (see SetUserPermissionsInTx) with only the local node's
@@ -87,8 +100,10 @@ func StartPolicySync(frequency int) {
 	}
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
-		if err := ReloadPolicy(); err != nil {
-			common.SysError(common.LogText("failed to reload authz policy: %s", err.Error()))
-		}
+		common.RunBackgroundWork(func() {
+			if err := ReloadPolicy(); err != nil {
+				common.SysError(common.LogText("failed to reload authz policy: %s", err.Error()))
+			}
+		})
 	}
 }

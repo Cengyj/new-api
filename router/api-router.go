@@ -14,7 +14,14 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// Both the startup listener and the initialized gateway serve this read-only
+// route independently of the sessions and audit tables being restored.
+func SetDatabaseRestoreStatusRoute(router *gin.Engine) {
+	router.GET("/api/database-backup/restore-status/:id", middleware.DisableCache(), middleware.DatabaseRestoreStatusRateLimit(), controller.GetDatabaseRestoreStatus)
+}
+
 func SetApiRouter(router *gin.Engine) {
+	SetDatabaseRestoreStatusRoute(router)
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
@@ -24,6 +31,25 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter.Use(middleware.PanicRecover())
 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
+	backupRoutes := apiRouter.Group("/database-backup")
+	backupRoutes.Use(middleware.DisableCache())
+	backupAdmin := backupRoutes.Group("")
+	backupAdmin.Use(middleware.RootAuth())
+	{
+		backupAdmin.GET("/status", controller.DatabaseBackupStatus)
+		backupAdmin.GET("/tasks/:id", controller.GetDatabaseBackupTask)
+		backupAdmin.GET("/restore/preflight/:id", controller.GetDatabaseRestorePreflight)
+		backupAdmin.PUT("/config", middleware.CriticalRateLimit(), controller.SaveDatabaseBackupConfig)
+		backupAdmin.POST("/logs/clear", middleware.CriticalRateLimit(), controller.ClearDatabaseBackupLogs)
+		backupAdmin.POST("/test-connection", middleware.CriticalRateLimit(), controller.TestDatabaseBackupConnection)
+		backupAdmin.POST("/buckets", middleware.CriticalRateLimit(), controller.ListDatabaseBackupBuckets)
+		backupAdmin.POST("/refresh", middleware.CriticalRateLimit(), controller.CreateDatabaseBackupTask)
+		backupAdmin.POST("/backup", middleware.CriticalRateLimit(), controller.CreateDatabaseBackupTask)
+		backupAdmin.POST("/local-repair", middleware.CriticalRateLimit(), controller.CreateDatabaseBackupTask)
+		backupAdmin.POST("/local-reupload", middleware.CriticalRateLimit(), controller.CreateDatabaseBackupTask)
+		backupAdmin.POST("/restore/preflight", middleware.CriticalRateLimit(), controller.CreateDatabaseRestorePreflight)
+		backupAdmin.POST("/restore/execute", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("database-restore"), controller.ExecuteDatabaseRestore)
+	}
 	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
 	{
 		apiRouter.GET("/setup", controller.GetSetup)

@@ -43,9 +43,9 @@ func StartCodexCredentialAutoRefreshTask() {
 			ticker := time.NewTicker(codexCredentialRefreshTickInterval)
 			defer ticker.Stop()
 
-			runCodexCredentialAutoRefreshOnce()
+			common.RunBackgroundWork(runCodexCredentialAutoRefreshOnce)
 			for range ticker.C {
-				runCodexCredentialAutoRefreshOnce()
+				common.RunBackgroundWork(runCodexCredentialAutoRefreshOnce)
 			}
 		})
 	})

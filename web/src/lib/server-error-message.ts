@@ -162,10 +162,22 @@ function messageText(value: unknown): string | undefined {
 export function getServerMessage(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined
   if (typeof value.message_key === 'string' && value.message_key) {
-    return i18next.t(
-      value.message_key,
-      isRecord(value.message_params) ? value.message_params : undefined
-    )
+    let params = isRecord(value.message_params)
+      ? value.message_params
+      : undefined
+    if (
+      value.message_key === '{{operation}} (database code: {{code}})' &&
+      typeof params?.operation === 'string'
+    ) {
+      params = { ...params, operation: i18next.t(params.operation) }
+    }
+    if (
+      value.message_key === 'R2 test object cleanup failed: {{reason}}' &&
+      typeof params?.reason === 'string'
+    ) {
+      params = { ...params, reason: i18next.t(params.reason) }
+    }
+    return i18next.t(value.message_key, params)
   }
   return messageText(value.message)
 }

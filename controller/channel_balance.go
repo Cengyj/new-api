@@ -233,10 +233,12 @@ func withBalanceTimeout(query func() (channelBalanceResult, error)) (channelBala
 		err    error
 	}
 	done := make(chan outcome, 1)
-	go func() {
+	if !common.GoBusinessWork(func() {
 		result, err := query()
 		done <- outcome{result: result, err: err}
-	}()
+	}) {
+		return channelBalanceResult{}, common.ErrMaintenanceInProgress
+	}
 	timer := time.NewTimer(balanceQueryTimeout)
 	defer timer.Stop()
 	select {

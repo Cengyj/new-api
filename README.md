@@ -257,6 +257,20 @@ For production, put the console behind HTTPS and configure your reverse proxy fo
 
 Pin an image version from [Releases](https://github.com/QuantumNous/new-api/releases), review its upgrade notes, and back up before upgrading. The `latest` tag follows published builds and can change; migrations and compatibility must be assessed for your existing installation.
 
+### Database backups to an existing R2 bucket
+
+Super administrators configure this custom build at **System settings → Operations → Database backup**. The feature and automatic schedule both default to off. Saving credentials does not enable it; an explicit connection test is available while disabled. The page detects the current main database, reuses its connection, and excludes a separate log database. Archives use HTTPS and R2's default encryption at rest, with no separate archive password.
+
+Mount `DATABASE_BACKUP_DIR` on persistent storage (the Docker default is `/data/backups`). Keep the **whole directory**, including `control/credential.key`, the independent control database, and `coordination/`; these retain encrypted R2 credentials, schedules, upload counts and recovery markers outside the database being restored. Do not copy a live control database or delete its key. The page exposes the single retained local archive and its repair/re-upload actions. R2 capacity is measured in archive and multipart bytes; manifest metadata is shown separately.
+
+PostgreSQL backup and restore require **18.0 or newer**, with a `pg_dump` major version at least as new as the server. The runtime image includes PostgreSQL 18/19 clients and MySQL 8.4 clients; other PostgreSQL majors need compatible clients. MySQL backup requires InnoDB and `LOCK INSTANCE FOR BACKUP` plus metadata-lock monitoring, so unsupported server capabilities are rejected without a table-lock fallback. Restore preflight needs permission to create and remove a temporary verification database on PostgreSQL/MySQL. Databases containing unsupported executable/custom objects are rejected with a specific reason. SQLite uses its online snapshot path, including committed WAL data.
+
+Choose one fixed application node as executor and persist its volume. Every other gateway node must run the same feature version, use its own stable `BACKUP_NODE_ID` and private persistent coordination directory, set `BACKUP_CONTROL_URL` to the executor's internal HTTPS origin, and read the executor's `coordination/node-token` through a private `BACKUP_NODE_TOKEN_FILE` (mode `0600`). This requires no additional backup container. All writer nodes must be enrolled before restoration; external writers must be stopped separately. Loss of the executor does not interrupt normal business, but restoration waits for every registered node. A missing heartbeat is never treated as node retirement. To retire a permanently stopped and database-isolated node, stop the executor and run `new-api backup retire-node --node-id ID --confirm-stopped` with its existing volume; historical unregistered gateway names use `--gateway-node NAME`. Restart the executor afterward. Do not retire a merely unreachable node.
+
+Backups keep the gateway online. Actual restore pauses gateway work across registered nodes, drains writes, saves a verified rollback point, replaces the main database and refreshes caches before resuming. Existing sessions and sensitive-operation proofs are invalidated after restore. The independent progress page remains available through a short-lived operation cookie. Interrupted overwrites remain fenced until recovery succeeds. Real R2 verification, image publication and production deployment must be recorded separately from source integration.
+
+The node-token file is a local HMAC signing key and is never sent over the network. Heartbeats use 45-second request signatures with durable replay rejection. Keep node clocks synchronized; a timestamp can be at most five seconds ahead of the executor. See [database backup validation](DATABASE_BACKUP_VALIDATION.md) for the tested versions, commands, results and remaining acceptance work.
+
 <a id="development"></a>
 
 ## Development and extensions

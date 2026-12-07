@@ -17,11 +17,11 @@ func StartAuthArtifactCleanup() {
 		return
 	}
 	go func() {
-		cleanupAuthArtifacts()
+		common.RunBackgroundWork(cleanupAuthArtifacts)
 		ticker := time.NewTicker(authArtifactCleanupInterval)
 		defer ticker.Stop()
 		for range ticker.C {
-			cleanupAuthArtifacts()
+			common.RunBackgroundWork(cleanupAuthArtifacts)
 		}
 	}()
 }

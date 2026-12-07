@@ -755,6 +755,9 @@ func TestSecurityEnrollmentOperationContext(t *testing.T) {
 		err                  error
 	}{
 		{"channel", "channel.key.read", `{"channel_id":123}`, nil},
+		{"database restore", "database.restore", `{"backup_id":"da745a61-7bb4-48bb-b0eb-2f6695c716ce","preflight_id":"adaab081-4c19-483b-b08d-e47a3d11a53b","target_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`, nil},
+		{"database restore missing target", "database.restore", `{"backup_id":"da745a61-7bb4-48bb-b0eb-2f6695c716ce","preflight_id":"adaab081-4c19-483b-b08d-e47a3d11a53b"}`, service.ErrVerificationContextInvalid},
+		{"database restore arbitrary object key", "database.restore", `{"backup_id":"../../foreign/archive","preflight_id":"adaab081-4c19-483b-b08d-e47a3d11a53b","target_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`, service.ErrVerificationContextInvalid},
 		{"missing channel", "channel.key.read", ``, service.ErrVerificationContextInvalid},
 		{"null channel", "channel.key.read", `{"channel_id":null}`, service.ErrVerificationContextInvalid},
 		{"string channel", "channel.key.read", `{"channel_id":"123"}`, service.ErrVerificationContextInvalid},
@@ -880,6 +883,50 @@ func TestSecurityEnrollmentProofConcurrentConsumption(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, successes)
+}
+
+func TestDatabaseRestoreProofRequiresRootAndBindsPreflight(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	_, err := service.GetVerificationRequirements(identity, service.VerificationScopeDatabaseRestore)
+	require.ErrorIs(t, err, service.ErrVerificationForbidden)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	operation := service.VerificationOperation{Scope: service.VerificationScopeDatabaseRestore, Context: []byte(`{"backup_id":"da745a61-7bb4-48bb-b0eb-2f6695c716ce","preflight_id":"adaab081-4c19-483b-b08d-e47a3d11a53b","target_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`)}
+	proof := issueSecurityEnrollmentProof(t, identity, operation, "password")
+	for _, test := range []struct{ name, old, replacement string }{
+		{"backup", "da745a61-7bb4-48bb-b0eb-2f6695c716ce", "f00d3333-1111-4222-8333-123456789abc"},
+		{"preflight", "adaab081-4c19-483b-b08d-e47a3d11a53b", "f00d3333-1111-4222-8333-123456789abc"},
+		{"target", strings.Repeat("a", 64), strings.Repeat("b", 64)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			changed := service.VerificationOperation{Scope: operation.Scope, Context: []byte(strings.Replace(string(operation.Context), test.old, test.replacement, 1))}
+			_, err := service.ConsumeOperationProof(proof, identity, changed)
+			assert.ErrorIs(t, err, service.ErrProofContext)
+		})
+	}
+	other := identity
+	other.SessionID = "another-session"
+	_, err = service.ConsumeOperationProof(proof, other, operation)
+	assert.ErrorIs(t, err, service.ErrAuthTokenInvalid)
+	_, err = service.ConsumeOperationProof(proof, identity, operation)
+	require.NoError(t, err)
+	_, err = service.ConsumeOperationProof(proof, identity, operation)
+	assert.ErrorIs(t, err, service.ErrProofConsumed)
+	patScope, listed := service.AccessTokenVerificationScope(service.VerificationScopeDatabaseRestore)
+	assert.True(t, listed)
+	assert.Empty(t, patScope)
+}
+
+func TestDatabaseRestoreProofRejectsAdministratorDemotedBeforeExecution(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	operation := service.VerificationOperation{Scope: service.VerificationScopeDatabaseRestore, Context: []byte(`{"backup_id":"da745a61-7bb4-48bb-b0eb-2f6695c716ce","preflight_id":"adaab081-4c19-483b-b08d-e47a3d11a53b","target_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`)}
+	proof := issueSecurityEnrollmentProof(t, identity, operation, "password")
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleAdminUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	_, err := service.ConsumeOperationProof(proof, identity, operation)
+	assert.ErrorIs(t, err, service.ErrVerificationForbidden)
 }
 
 func TestSecurityEnrollmentProofRequiresLiveRecordAndExactDeadline(t *testing.T) {

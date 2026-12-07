@@ -57,7 +57,7 @@ func writeUserCache(user *UserBase, includeQuota bool) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), walletCacheCoordinationTimeout)
 	defer cancel()
-	connection := common.RDB.Conn(ctx)
+	connection := common.RedisConnection(ctx)
 	defer connection.Close()
 	fillToken, err := reserveWalletCacheFill(ctx, connection, user.Id)
 	if err != nil {

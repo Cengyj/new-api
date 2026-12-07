@@ -41,7 +41,8 @@ var (
 	originOnce sync.Once
 	originID   string
 
-	subscriberOnce sync.Once
+	subscriberMu     sync.Mutex
+	subscriberCancel context.CancelFunc
 )
 
 func Register(channelID int, kind string, close func(reason string)) func() {
@@ -111,6 +112,25 @@ func CloseChannelsAndBroadcast(channelIDs []int, reason string) int {
 }
 
 func StartSubscriber(ctx context.Context) {
+	subscriberMu.Lock()
+	defer subscriberMu.Unlock()
+	if subscriberCancel != nil {
+		return
+	}
+	startSubscriberLocked(ctx)
+}
+
+func RestartSubscriber(ctx context.Context) {
+	subscriberMu.Lock()
+	defer subscriberMu.Unlock()
+	if subscriberCancel != nil {
+		subscriberCancel()
+		subscriberCancel = nil
+	}
+	startSubscriberLocked(ctx)
+}
+
+func startSubscriberLocked(ctx context.Context) {
 	rdb := common.RDB
 	if !common.RedisEnabled || rdb == nil {
 		return
@@ -118,13 +138,12 @@ func StartSubscriber(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	subscriberOnce.Do(func() {
-		go func() {
-			pubsub := rdb.Subscribe(ctx, channelCloseTopic(rdb.Options().DB))
-			defer pubsub.Close()
-			receiveChannelCloseEvents(ctx, pubsub.Channel(), getOriginID())
-		}()
-	})
+	ctx, subscriberCancel = context.WithCancel(ctx)
+	go func() {
+		pubsub := rdb.Subscribe(ctx, channelCloseTopic(rdb.Options().DB))
+		defer pubsub.Close()
+		receiveChannelCloseEvents(ctx, pubsub.Channel(), getOriginID())
+	}()
 }
 
 func PublishCloseChannels(ctx context.Context, channelIDs []int, reason string) error {
@@ -150,7 +169,7 @@ func PublishCloseChannels(ctx context.Context, channelIDs []int, reason string) 
 func channelCloseTopic(database int) string {
 	// Redis Pub/Sub crosses logical databases, unlike the cache keys. Include
 	// the selected database so independent deployments cannot close each other.
-	return fmt.Sprintf("%s:db:%d", redisChannel, database)
+	return fmt.Sprintf("%s%s:db:%d", common.RedisNamespace(), redisChannel, database)
 }
 
 func receiveChannelCloseEvents(ctx context.Context, ch <-chan *redis.Message, origin string) {

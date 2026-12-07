@@ -1,7 +1,10 @@
 package model
 
 import (
+	"context"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -59,6 +62,7 @@ func resetBatchUpdateTestState(t *testing.T) {
 	t.Helper()
 	oldBatchEnabled := common.BatchUpdateEnabled
 	common.BatchUpdateEnabled = false
+	batchFlushStores, batchFlushID = nil, ""
 	for i := range BatchUpdateTypeCount {
 		batchUpdateLocks[i].Lock()
 		batchUpdateStores[i] = make(map[int]int)
@@ -66,6 +70,7 @@ func resetBatchUpdateTestState(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		common.BatchUpdateEnabled = oldBatchEnabled
+		batchFlushStores, batchFlushID = nil, ""
 		for i := range BatchUpdateTypeCount {
 			batchUpdateLocks[i].Lock()
 			batchUpdateStores[i] = make(map[int]int)
@@ -258,4 +263,109 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	cached, err = cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
 	assert.Equal(t, 100, cached.RemainQuota)
+}
+
+func TestMaintenanceBufferedWritesDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []struct{ name, env string }{
+		{"sqlite", ""}, {"mysql", "TEST_BACKUP_MYSQL_DSN"}, {"postgres", "TEST_BACKUP_POSTGRES_DSN"},
+	} {
+		t.Run(dialect.name, func(t *testing.T) {
+			dsn := os.Getenv(dialect.env)
+			if dialect.env != "" && dsn == "" {
+				t.Skip("isolated backup test DSN is not configured")
+			}
+			t.Setenv("SQL_DSN", dsn)
+			oldDB, oldPath, oldGate, oldMaster := DB, common.SQLitePath, common.BusinessWork, common.IsMasterNode
+			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+			common.SQLitePath, common.BusinessWork, common.IsMasterNode = filepath.Join(t.TempDir(), "maintenance.db"), common.NewWorkGate(), false
+			t.Cleanup(func() {
+				DB, common.SQLitePath, common.BusinessWork, common.IsMasterNode = oldDB, oldPath, oldGate, oldMaster
+				common.SetDatabaseTypes(oldMain, oldLog)
+				initCol()
+			})
+			resetBatchUpdateTestState(t)
+			CacheQuotaData, quotaDataFlushPending, quotaDataFlushID = make(map[string]*QuotaData), nil, ""
+			t.Cleanup(func() { CacheQuotaData, quotaDataFlushPending, quotaDataFlushID = make(map[string]*QuotaData), nil, "" })
+			require.NoError(t, InitDB())
+			db := DB
+			t.Cleanup(func() {
+				_ = common.BusinessWork.Resume(common.BusinessWork.Status().Epoch)
+				require.NoError(t, closeDB(db))
+			})
+			tables := []any{&User{}, &QuotaData{}, &BufferedWriteReceipt{}}
+			require.NoError(t, db.Migrator().DropTable(tables...))
+			// Representative released tables and data predate the receipt migration.
+			require.NoError(t, db.AutoMigrate(&User{}, &QuotaData{}))
+			user := User{Username: "restore-buffer", Password: "unused", Quota: 100, AffCode: "restore-buffer"}
+			require.NoError(t, db.Create(&user).Error)
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(tables...))
+			}
+			var version string
+			query := "SELECT version()"
+			if dialect.name == "sqlite" {
+				query = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(query).Scan(&version).Error)
+			t.Logf("maintenance matrix server %s", version)
+
+			apply := func(tx *gorm.DB) error {
+				return tx.Model(&User{}).Where("id = ?", user.Id).Update("request_count", gorm.Expr("request_count + 1")).Error
+			}
+			require.NoError(t, CommitBufferedWrites(context.Background(), "same-logical-flush", apply))
+			require.NoError(t, CommitBufferedWrites(context.Background(), "same-logical-flush", apply))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 1, user.RequestCount)
+			require.NoError(t, db.Model(&User{}).Where("id = ?", user.Id).Update("request_count", 0).Error)
+
+			addNewRecord(BatchUpdateTypeUserQuota, user.Id, -10)
+			addNewRecord(BatchUpdateTypeUsedQuota, user.Id, 10)
+			addNewRecord(BatchUpdateTypeRequestCount, user.Id, 1)
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.Error(t, FlushBatchUpdates(canceled))
+			require.NotEmpty(t, batchFlushID)
+			// Simulate an acknowledged-on-server commit whose response was lost.
+			require.NoError(t, CommitBufferedWrites(context.Background(), batchFlushID, func(tx *gorm.DB) error {
+				return tx.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]any{"quota": 90, "used_quota": 10, "request_count": 1}).Error
+			}))
+			addNewRecord(BatchUpdateTypeUserQuota, user.Id, -7)
+			addNewRecord(BatchUpdateTypeUsedQuota, user.Id, 7)
+			addNewRecord(BatchUpdateTypeRequestCount, user.Id, 1)
+			require.NoError(t, FlushBatchUpdates(context.Background()))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, 83, user.Quota)
+			assert.Equal(t, 17, user.UsedQuota)
+			assert.Equal(t, 2, user.RequestCount)
+
+			params := QuotaDataLogParams{UserID: user.Id, Username: user.Username, ModelName: "restore-model", CreatedAt: 3600, Quota: 11, TokenUsed: 3}
+			LogQuotaData(params)
+			require.Error(t, FlushQuotaDataCache(canceled))
+			LogQuotaData(params)
+			require.NoError(t, FlushQuotaDataCache(context.Background()))
+			var data QuotaData
+			require.NoError(t, db.First(&data).Error)
+			assert.Equal(t, 2, data.Count)
+			assert.Equal(t, 22, data.Quota)
+			assert.Equal(t, 6, data.TokenUsed)
+
+			retainedHandle := db.Session(&gorm.Session{})
+			transaction := db.Begin()
+			require.NoError(t, transaction.Error)
+			require.NoError(t, common.BusinessWork.Pause(1))
+			require.ErrorIs(t, common.BusinessWork.Freeze(1), common.ErrMaintenanceBusy)
+			require.NoError(t, transaction.Rollback().Error)
+			require.NoError(t, common.BusinessWork.Drain(context.Background(), 1))
+			require.NoError(t, common.BusinessWork.Freeze(1))
+			assert.ErrorIs(t, db.Model(&User{}).Where("id = ?", user.Id).Update("quota", 0).Error, common.ErrMaintenanceInProgress)
+			maintenance := common.MaintenanceContext(context.Background())
+			require.NoError(t, db.WithContext(maintenance).Model(&User{}).Where("id = ?", user.Id).Update("quota", 81).Error)
+			require.NoError(t, ReopenMainDatabase(maintenance))
+			require.Same(t, db, DB)
+			require.NoError(t, common.BusinessWork.Resume(1))
+			require.NoError(t, retainedHandle.First(&user, user.Id).Error)
+			assert.Equal(t, 81, user.Quota)
+			require.NoError(t, db.Model(&User{}).Where("id = ?", user.Id).Update("quota", 82).Error)
+		})
+	}
 }

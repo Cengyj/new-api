@@ -195,7 +195,7 @@ func GetUserCache(userId int) (*UserBase, error) {
 		var fillToken string
 		var fillErr error
 		if attempt == 0 {
-			reservation := common.RDB.Conn(ctx)
+			reservation := common.RedisConnection(ctx)
 			fillToken, fillErr = reserveWalletCacheFill(ctx, reservation, userId)
 			_ = reservation.Close()
 		}
@@ -208,7 +208,7 @@ func GetUserCache(userId int) (*UserBase, error) {
 			if len(users) != 1 {
 				return gorm.ErrRecordNotFound
 			}
-			connection := common.RDB.Conn(ctx)
+			connection := common.RedisConnection(ctx)
 			defer connection.Close()
 			if attempt > 0 {
 				// Serialize competing retries before replacing their reservation.
@@ -372,7 +372,7 @@ func captureWalletCreditCache(tx *gorm.DB, userID int, operation string) (string
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), walletCacheCoordinationTimeout)
 	defer cancel()
-	connection := common.RDB.Conn(ctx)
+	connection := common.RedisConnection(ctx)
 	defer connection.Close()
 	attempt := common.GetUUID()
 	const observeScript = walletCacheRunGuard + `

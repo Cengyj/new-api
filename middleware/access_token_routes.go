@@ -41,6 +41,19 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // Casbin-guarded routes declare themselves through
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
+	"GET /api/database-backup/status":                accessTokenSessionRule,
+	"GET /api/database-backup/tasks/:id":             accessTokenSessionRule,
+	"GET /api/database-backup/restore/preflight/:id": accessTokenSessionRule,
+	"PUT /api/database-backup/config":                accessTokenSessionRule,
+	"POST /api/database-backup/logs/clear":           accessTokenSessionRule,
+	"POST /api/database-backup/test-connection":      accessTokenSessionRule,
+	"POST /api/database-backup/buckets":              accessTokenSessionRule,
+	"POST /api/database-backup/refresh":              accessTokenSessionRule,
+	"POST /api/database-backup/backup":               accessTokenSessionRule,
+	"POST /api/database-backup/local-repair":         accessTokenSessionRule,
+	"POST /api/database-backup/local-reupload":       accessTokenSessionRule,
+	"POST /api/database-backup/restore/preflight":    accessTokenSessionRule,
+	"POST /api/database-backup/restore/execute":      accessTokenSessionRule,
 	// router/api-router.go: top level
 	"GET /api/models":                     accessTokenScopeRule("profile:read"),
 	"GET /api/status/test":                accessTokenScopeRule("log:read"),

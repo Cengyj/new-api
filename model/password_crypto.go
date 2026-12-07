@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -23,8 +24,13 @@ type LoginEncryptionKey struct {
 // InitPasswordEncryption loads the shared login-encryption key from its
 // dedicated store. Concurrent replicas converge through the unique slot.
 func InitPasswordEncryption() error {
+	return InitPasswordEncryptionContext(context.Background())
+}
+
+func InitPasswordEncryptionContext(ctx context.Context) error {
+	db := DB.WithContext(ctx)
 	var stored LoginEncryptionKey
-	queryErr := DB.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error
+	queryErr := db.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error
 	if queryErr == nil {
 		if err := common.LoadPasswordEncryptionPrivateKey(stored.PrivateKeyPEM); err != nil {
 			return fmt.Errorf("load persisted password encryption key: %w", err)
@@ -43,14 +49,14 @@ func InitPasswordEncryption() error {
 		Slot:          activeLoginEncryptionKeySlot,
 		PrivateKeyPEM: privateKeyPEM,
 	}
-	if err := DB.Clauses(clause.OnConflict{
+	if err := db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "slot"}},
 		DoNothing: true,
 	}).Create(&candidate).Error; err != nil {
 		return fmt.Errorf("persist password encryption key: %w", err)
 	}
 
-	if err := DB.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error; err != nil {
+	if err := db.Where("slot = ?", activeLoginEncryptionKeySlot).First(&stored).Error; err != nil {
 		return fmt.Errorf("reload password encryption key: %w", err)
 	}
 	if err := common.LoadPasswordEncryptionPrivateKey(stored.PrivateKeyPEM); err != nil {

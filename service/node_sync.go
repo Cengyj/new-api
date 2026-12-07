@@ -126,9 +126,11 @@ func StartNodeSync() {
 		ticker := time.NewTicker(nodeSyncInterval)
 		defer ticker.Stop()
 		for range ticker.C {
-			if syncNodeTopics(context.Background()) {
-				reportSystemInstanceWithLog()
-			}
+			common.RunBackgroundWork(func() {
+				if syncNodeTopics(context.Background()) {
+					reportSystemInstanceWithLog()
+				}
+			})
 		}
 	})
 }

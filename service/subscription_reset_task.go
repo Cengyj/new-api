@@ -35,9 +35,9 @@ func StartSubscriptionQuotaResetTask() {
 			ticker := time.NewTicker(subscriptionResetTickInterval)
 			defer ticker.Stop()
 
-			runSubscriptionQuotaResetOnce()
+			common.RunBackgroundWork(runSubscriptionQuotaResetOnce)
 			for range ticker.C {
-				runSubscriptionQuotaResetOnce()
+				common.RunBackgroundWork(runSubscriptionQuotaResetOnce)
 			}
 		})
 	})

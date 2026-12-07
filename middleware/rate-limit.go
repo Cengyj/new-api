@@ -187,6 +187,19 @@ func GlobalAPIRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// Restore progress is served before Redis initialization and while normal
+// writes are fenced. The read-only poll uses the API read budget on this node.
+func DatabaseRestoreStatusRateLimit() gin.HandlerFunc {
+	if !common.GlobalApiRateLimitEnable {
+		return defNext
+	}
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	limit, duration := common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration
+	return func(c *gin.Context) {
+		memoryRateLimiter(c, limit, duration, "database-restore-status:")
+	}
+}
+
 func CriticalRateLimit() func(c *gin.Context) {
 	if common.CriticalRateLimitEnable {
 		return rateLimitFactory(common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "CT")

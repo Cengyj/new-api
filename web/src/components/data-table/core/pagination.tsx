@@ -40,6 +40,7 @@ type DataTablePaginationProps<TData> = {
   table: Table<TData>
   compact?: boolean
   disabled?: boolean
+  layout?: 'default' | 'spread'
 }
 
 const PAGE_SIZE_OPTIONS = [10, 20, 30, 40, 50, 100] as const
@@ -52,8 +53,10 @@ export function DataTablePagination<TData>({
   table,
   compact = false,
   disabled = false,
+  layout = 'default',
 }: DataTablePaginationProps<TData>) {
   const { t } = useTranslation()
+  const spread = layout === 'spread'
   const pagination = table.getState().pagination
   const currentPage = pagination.pageIndex + 1
   const pageSize = pagination.pageSize
@@ -107,47 +110,69 @@ export function DataTablePagination<TData>({
     <nav
       aria-label={t('Page')}
       className={cn(
-        '@container/pagination flex min-w-0 items-center justify-end overflow-clip'
+        '@container/pagination flex min-w-0 items-center',
+        spread ? 'w-full' : 'justify-end overflow-clip'
       )}
-      style={{ overflowClipMargin: 1 }}
+      style={spread ? undefined : { overflowClipMargin: 1 }}
     >
-      <div className='flex min-w-0 shrink-0 items-center gap-2 @xl/pagination:gap-3'>
-        <div className='flex shrink-0 items-baseline gap-1.5 text-xs font-medium whitespace-nowrap sm:text-sm'>
-          <span className='text-muted-foreground/80'>{t('Total:')}</span>
-          <span className='text-foreground tabular-nums'>
-            {totalRows.toLocaleString()}
-          </span>
+      <div
+        className={cn(
+          'flex min-w-0 items-center gap-2 @xl/pagination:gap-3',
+          spread ? 'w-full flex-wrap justify-between gap-y-2' : 'shrink-0'
+        )}
+      >
+        <div
+          className={
+            spread
+              ? 'flex min-w-0 flex-wrap items-center gap-2 @xl/pagination:gap-3'
+              : 'contents'
+          }
+        >
+          <div className='flex shrink-0 items-baseline gap-1.5 text-xs font-medium whitespace-nowrap sm:text-sm'>
+            <span className='text-muted-foreground/80'>{t('Total:')}</span>
+            <span className='text-foreground tabular-nums'>
+              {totalRows.toLocaleString()}
+            </span>
+          </div>
+
+          <div className='flex shrink-0 items-center gap-1.5 @lg/pagination:gap-2'>
+            <p className='text-muted-foreground/80 hidden text-sm font-medium whitespace-nowrap @2xl/pagination:block'>
+              {t('Rows per page')}
+            </p>
+            <Select
+              disabled={disabled}
+              items={PAGE_SIZE_SELECT_ITEMS}
+              value={`${pageSize}`}
+              onValueChange={(value) => {
+                if (disabled) return
+                table.setPageSize(Number(value))
+              }}
+            >
+              <SelectTrigger
+                aria-label={t('Rows per page')}
+                className='text-foreground h-8 w-[64px] font-medium tabular-nums sm:w-[70px]'
+              >
+                <SelectValue placeholder={pageSize} />
+              </SelectTrigger>
+              <SelectContent side='top' alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {PAGE_SIZE_OPTIONS.map((pageSize) => (
+                    <SelectItem key={pageSize} value={`${pageSize}`}>
+                      {pageSize}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </div>
         </div>
 
-        <div className='flex shrink-0 items-center gap-1.5 @lg/pagination:gap-2'>
-          <p className='text-muted-foreground/80 hidden text-sm font-medium whitespace-nowrap @2xl/pagination:block'>
-            {t('Rows per page')}
-          </p>
-          <Select
-            disabled={disabled}
-            items={PAGE_SIZE_SELECT_ITEMS}
-            value={`${pageSize}`}
-            onValueChange={(value) => {
-              if (disabled) return
-              table.setPageSize(Number(value))
-            }}
-          >
-            <SelectTrigger className='text-foreground h-8 w-[64px] font-medium tabular-nums sm:w-[70px]'>
-              <SelectValue placeholder={pageSize} />
-            </SelectTrigger>
-            <SelectContent side='top' alignItemWithTrigger={false}>
-              <SelectGroup>
-                {PAGE_SIZE_OPTIONS.map((pageSize) => (
-                  <SelectItem key={pageSize} value={`${pageSize}`}>
-                    {pageSize}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </div>
-
-        <div className='flex min-w-0 shrink-0 items-center gap-1 @lg/pagination:gap-1.5 @xl/pagination:gap-2'>
+        <div
+          className={cn(
+            'flex min-w-0 items-center gap-1 @lg/pagination:gap-1.5 @xl/pagination:gap-2',
+            spread ? 'ml-auto max-w-full flex-wrap justify-end' : 'shrink-0'
+          )}
+        >
           <Button
             variant='outline'
             className='text-muted-foreground hover:text-foreground disabled:text-muted-foreground/50 size-8 p-0 @max-lg/pagination:hidden'
@@ -167,8 +192,25 @@ export function DataTablePagination<TData>({
             <ChevronLeftIcon className='h-4 w-4' />
           </Button>
 
+          {spread && (
+            <span
+              className={cn(
+                'text-muted-foreground px-1 text-xs whitespace-nowrap tabular-nums',
+                pageItems.length > 0 && '@lg/pagination:hidden'
+              )}
+              aria-live='polite'
+            >
+              {currentPage} / {totalPages < 0 ? '—' : Math.max(1, totalPages)}
+            </span>
+          )}
           {pageItems.map(({ page: pageNumber, key }) => (
-            <div key={key} className='flex items-center'>
+            <div
+              key={key}
+              className={cn(
+                'flex items-center',
+                spread && '@max-lg/pagination:hidden'
+              )}
+            >
               {pageNumber === '...' ? (
                 <span className='text-muted-foreground/60 px-0.5 text-sm @lg/pagination:px-1'>
                   ...

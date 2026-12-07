@@ -16,9 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useParams } from '@tanstack/react-router'
+
 import { useStatus } from '@/hooks/use-status'
 
 import { SettingsPage } from '../components/settings-page'
+import { DatabaseBackupPage } from '../database-backup'
 import type { OperationsSettings } from '../types'
 import {
   OPERATIONS_DEFAULT_SECTION,
@@ -67,6 +70,14 @@ const defaultOperationsSettings: OperationsSettings = {
 }
 
 export function OperationsSettings() {
+  const params = useParams({
+    from: '/_authenticated/system-settings/operations/$section',
+  })
+  if (params.section === 'database-backup') return <DatabaseBackupPage />
+  return <GeneralOperationsSettings />
+}
+
+function GeneralOperationsSettings() {
   const { status } = useStatus()
 
   return (

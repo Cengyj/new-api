@@ -216,6 +216,7 @@ type reportJob struct {
 	// taskData and taskURL are the result of a task, which run reads.
 	taskData []byte
 	taskURL  string
+	done     func()
 }
 
 // Report hands a finished relay request to the report hooks of its plan:
@@ -477,6 +478,13 @@ func (q *reportQueue) admit(size int64) bool {
 
 // push queues an admitted job without waiting; a full queue drops it.
 func (q *reportQueue) push(job *reportJob) {
+	done, err := common.BusinessWork.BeginContinuation()
+	if err != nil {
+		q.bytes.Add(-job.size)
+		q.drop()
+		return
+	}
+	job.done = done
 	q.start.Do(func() {
 		for range q.workers {
 			go q.work()
@@ -485,6 +493,7 @@ func (q *reportQueue) push(job *reportJob) {
 	select {
 	case q.jobs <- job:
 	default:
+		done()
 		q.bytes.Add(-job.size)
 		q.drop()
 	}
@@ -493,6 +502,7 @@ func (q *reportQueue) push(job *reportJob) {
 func (q *reportQueue) work() {
 	for job := range q.jobs {
 		job.run()
+		job.done()
 		q.bytes.Add(-job.size)
 	}
 }

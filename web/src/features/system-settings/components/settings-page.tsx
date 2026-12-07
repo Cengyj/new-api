@@ -17,15 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useParams } from '@tanstack/react-router'
-import { useMemo, useState, type ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ErrorState } from '@/components/error-state'
-import { SectionPageLayout } from '@/components/layout'
 
 import { useSystemOptions, getOptionValue } from '../hooks/use-system-options'
 import type { SystemOption } from '../types'
-import { SettingsPageProvider } from './settings-page-context'
+import { SettingsPageFrame } from './settings-page-frame'
 
 type SettingsPageProps<
   TSettings extends Record<string, string | number | boolean | unknown[]>,
@@ -49,48 +48,6 @@ type SettingsPageProps<
     settings: TSettings,
     raw: SystemOption[] | undefined
   ) => TSettings
-}
-
-type SettingsPageFrameProps = {
-  title: ReactNode
-  children: ReactNode
-}
-
-function SettingsPageFrame(props: SettingsPageFrameProps) {
-  const [actionsContainer, setActionsContainer] =
-    useState<HTMLDivElement | null>(null)
-  const [titleStatusContainer, setTitleStatusContainer] =
-    useState<HTMLSpanElement | null>(null)
-
-  return (
-    <SettingsPageProvider
-      actionsContainer={actionsContainer}
-      titleStatusContainer={titleStatusContainer}
-    >
-      <SectionPageLayout>
-        <SectionPageLayout.Title>
-          <span className='inline-flex max-w-full min-w-0 items-center gap-2 align-middle'>
-            <span className='truncate'>{props.title}</span>
-            <span
-              ref={setTitleStatusContainer}
-              className='inline-flex min-w-0 shrink-0 items-center'
-            />
-          </span>
-        </SectionPageLayout.Title>
-        <SectionPageLayout.Actions>
-          <div
-            ref={setActionsContainer}
-            className='flex flex-wrap items-center justify-end gap-2'
-          />
-        </SectionPageLayout.Actions>
-        <SectionPageLayout.Content>
-          <div className='flex h-full min-h-0 w-full flex-col gap-4'>
-            {props.children}
-          </div>
-        </SectionPageLayout.Content>
-      </SectionPageLayout>
-    </SettingsPageProvider>
-  )
 }
 
 /**
