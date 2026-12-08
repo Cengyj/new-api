@@ -21,6 +21,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { createAppQueryClient } from '@/lib/query-client'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { RestoreBackupDialog } from '../restore-dialog'
@@ -64,6 +65,38 @@ it('disables destructive confirmation while online preflight is still running', 
     screen.getByRole('button', { name: 'Verify identity and restore' })
   ).toBeDisabled()
   expect(post).not.toHaveBeenCalled()
+  client.clear()
+})
+
+it('loads a completed preflight immediately under the application query freshness policy', async () => {
+  const ready = readyPreflight()
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: ready },
+  })
+  const client = await renderBackupView(
+    <RestoreBackupDialog
+      initial={{
+        task: {
+          ...task,
+          task_id: ready.preflight_id,
+          type: 'database_restore_preflight',
+          status: 'succeeded',
+          phase: 'awaiting_confirmation',
+        },
+      }}
+      onClose={vi.fn()}
+    />,
+    createAppQueryClient()
+  )
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: 'Verify identity and restore' })
+    ).toBeEnabled()
+  )
+  expect(get).toHaveBeenCalledWith(
+    `/api/database-backup/restore/preflight/${ready.preflight_id}`,
+    expect.objectContaining({ disableDuplicate: true })
+  )
   client.clear()
 })
 
@@ -200,6 +233,173 @@ it('does not allow an expired preflight to start verification', async () => {
     screen.queryByText(
       'Download, integrity and compatibility checks passed. Confirm to pause writes and restore.'
     )
+  ).not.toBeInTheDocument()
+  expect(post).not.toHaveBeenCalled()
+  client.clear()
+})
+
+it.each(['accepted', 'unconfirmed', 'forbidden'] as const)(
+  'reconciles a lost restore response as %s without submitting the authorization again',
+  async (outcome) => {
+    const ready = readyPreflight()
+    let submitted = false
+    let completed = false
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/verify/methods') {
+        return {
+          data: {
+            success: true,
+            data: {
+              scope: 'database.restore',
+              methods: [{ method: 'password', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            },
+          },
+        }
+      }
+      if (submitted && outcome === 'forbidden') {
+        throw Object.assign(new Error('Access denied'), {
+          response: { status: 403, data: { message: 'Access denied' } },
+        })
+      }
+      return {
+        data: {
+          success: true,
+          data:
+            submitted && outcome === 'accepted'
+              ? {
+                  task: {
+                    ...task,
+                    task_id: 'accepted-restore',
+                    type: 'database_restore',
+                    status: completed ? 'succeeded' : 'running',
+                    phase: completed ? 'completed' : 'restoring',
+                  },
+                }
+              : ready,
+        },
+      }
+    })
+    const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/verify') {
+        return {
+          data: {
+            success: true,
+            data: {
+              proof_token: 'one-use-proof',
+              expires_at: ready.expires_at,
+              method: 'password',
+              scope: 'database.restore',
+            },
+          },
+        }
+      }
+      submitted = true
+      throw new Error('Connection lost')
+    })
+    const refresh = vi.fn(async () => undefined)
+    const queryClient = createAppQueryClient()
+    queryClient.setDefaultOptions({
+      ...queryClient.getDefaultOptions(),
+      mutations: { retry: 1, retryDelay: 0 },
+    })
+    const client = await renderBackupView(
+      <RestoreBackupDialog
+        initial={ready}
+        onClose={vi.fn()}
+        onRefresh={refresh}
+      />,
+      queryClient
+    )
+    const user = userEvent.setup()
+    await user.click(
+      await screen.findByRole('button', { name: 'Verify identity and restore' })
+    )
+    await user.type(
+      await screen.findByLabelText('Password', { selector: 'input' }),
+      'correct-password'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    const refreshButton = await screen.findByRole('button', {
+      name: 'Refresh status',
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Verify identity and restore' })
+    ).not.toBeInTheDocument()
+    if (outcome === 'accepted') {
+      expect(await screen.findByText('Restoring the database')).toBeVisible()
+      completed = true
+    } else if (outcome === 'forbidden') {
+      expect(await screen.findByText('Access denied')).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Sign In' })).toHaveAttribute(
+        'href',
+        '/sign-in'
+      )
+    } else {
+      expect(
+        await screen.findByText(
+          'The restore request has no confirmed result yet. Refresh status or check the backup logs before starting another restore.'
+        )
+      ).toBeVisible()
+    }
+    await waitFor(() => expect(refreshButton).toBeEnabled())
+    await user.click(refreshButton)
+    if (outcome === 'accepted') {
+      expect(await screen.findByText('Completed')).toBeVisible()
+    }
+    expect(refresh).toHaveBeenCalled()
+    expect(get).toHaveBeenCalledWith(
+      `/api/database-backup/restore/preflight/${ready.preflight_id}`,
+      expect.objectContaining({ skipAuthRefresh: true, skipErrorHandler: true })
+    )
+    expect(
+      get.mock.calls.filter(([url]) => url.includes('/restore/preflight/'))
+        .length
+    ).toBeGreaterThanOrEqual(2)
+    expect(
+      post.mock.calls.filter(
+        ([url]) => url === '/api/database-backup/restore/execute'
+      )
+    ).toHaveLength(1)
+    client.clear()
+  }
+)
+
+it('reopens a consumed preflight as read-only progress and preserves that boundary after a read fails', async () => {
+  const pending = { task: { ...task, type: 'database_restore_preflight' } }
+  vi.spyOn(api, 'get')
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          task: {
+            ...task,
+            type: 'database_restore',
+            phase: 'refreshing',
+            error: 'Database restored; some nodes are waiting to resume',
+          },
+        },
+      },
+    })
+    .mockRejectedValue({ response: { status: 503 } })
+  const post = vi.spyOn(api, 'post')
+  const client = await renderBackupView(
+    <RestoreBackupDialog initial={pending} onClose={vi.fn()} />
+  )
+  expect(
+    await screen.findByText(
+      'Database restored; some nodes are waiting to resume'
+    )
+  ).toBeVisible()
+  await userEvent.click(screen.getByRole('button', { name: 'Refresh status' }))
+  expect(
+    await screen.findByText(
+      'Restore status is temporarily unavailable or this access has expired.'
+    )
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: 'Verify identity and restore' })
   ).not.toBeInTheDocument()
   expect(post).not.toHaveBeenCalled()
   client.clear()

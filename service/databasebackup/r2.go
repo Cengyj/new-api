@@ -53,6 +53,7 @@ type multipartObject struct {
 }
 
 type remote interface {
+	Close()
 	List(context.Context) (inventory, error)
 	BucketUsage(context.Context) (int64, error)
 	Upload(context.Context, Manifest, string) error
@@ -90,6 +91,7 @@ type r2Remote struct {
 	config       Config
 	deploymentID string
 	manifests    map[string]listedManifest // Scoped to this task's remote client.
+	archives     map[string]string         // Listed archive ETags are deletion preconditions.
 }
 
 type listedManifest struct {
@@ -103,12 +105,27 @@ type guardedTransport struct {
 }
 
 func (t guardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	if t.guard != nil {
 		if err := t.guard(); err != nil {
 			return nil, err
 		}
 	}
 	return t.base.RoundTrip(req)
+}
+
+func (t guardedTransport) CloseIdleConnections() {
+	if transport, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		transport.CloseIdleConnections()
+	}
+}
+
+func (r *r2Remote) Close() {
+	if client, ok := r.client.Options().HTTPClient.(interface{ CloseIdleConnections() }); ok {
+		client.CloseIdleConnections()
+	}
 }
 
 var accountPattern = regexp.MustCompile(`^[a-fA-F0-9]{32}$`)
@@ -248,7 +265,7 @@ func r2Error(err error) error {
 	// contain request URLs, headers, credentials, or provider response bodies.
 	operation := "request"
 	var operationError *smithy.OperationError
-	if errors.As(err, &operationError) && slices.Contains([]string{"AbortMultipartUpload", "CompleteMultipartUpload", "CreateMultipartUpload", "DeleteObject", "GetObject", "ListBuckets", "ListMultipartUploads", "ListObjectsV2", "ListParts", "PutObject", "UploadPart"}, operationError.Operation()) {
+	if errors.As(err, &operationError) && slices.Contains([]string{"AbortMultipartUpload", "CompleteMultipartUpload", "CreateMultipartUpload", "DeleteObject", "GetObject", "HeadObject", "ListBuckets", "ListMultipartUploads", "ListObjectsV2", "ListParts", "PutObject", "UploadPart"}, operationError.Operation()) {
 		operation = operationError.Operation()
 	}
 	status := 0
@@ -315,6 +332,12 @@ func validManifest(m Manifest, namespace, id string) bool {
 	_, idErr := uuid.Parse(m.ID)
 	digest, hashErr := hex.DecodeString(m.SHA256)
 	return namespace != "" && idErr == nil && m.ID == id && m.DeploymentID == namespace && m.ArchiveVersion == ArchiveVersion && m.SnapshotAt > 0 && m.SnapshotAt <= 253402300799 && m.Size > 0 && m.Size <= 9007199254740991 && m.DatabaseBytes >= 0 && m.DatabaseBytes <= 9007199254740991 && hashErr == nil && len(digest) == sha256.Size
+}
+
+// Upload and verification receipts may advance while the snapshot is unchanged.
+func (m Manifest) sameArchive(other Manifest) bool {
+	m.UploadedAt, m.VerifiedAt = other.UploadedAt, other.VerifiedAt
+	return m == other
 }
 
 // BucketUsage includes every object and uploaded multipart part in the selected
@@ -428,6 +451,7 @@ func (r *r2Remote) List(ctx context.Context) (inventory, error) {
 	inv.Namespace = namespace
 	prefix := r.config.Prefix + "/archives/"
 	archiveIndex := map[string]int{}
+	archiveTags := map[string]string{}
 	type manifestFile struct{ id, etag string }
 	var metadata []manifestFile
 	_, err = r.scanStorage(ctx, &prefix, func(key string, size int64, etag string) {
@@ -436,6 +460,7 @@ func (r *r2Remote) List(ctx context.Context) (inventory, error) {
 			inv.UsedBytes += size
 			if _, err := uuid.Parse(id); err == nil {
 				archiveIndex[id] = len(inv.Backups)
+				archiveTags[id] = etag
 				inv.Backups = append(inv.Backups, Backup{Manifest: Manifest{ID: id, Size: size}, ActualSize: size, Reason: "Backup metadata is missing or invalid"})
 			}
 			return
@@ -488,6 +513,7 @@ func (r *r2Remote) List(ctx context.Context) (inventory, error) {
 		}
 	}
 	r.manifests = inv.manifests
+	r.archives = archiveTags
 	slices.SortFunc(inv.Backups, func(a, b Backup) int {
 		if a.SnapshotAt > b.SnapshotAt {
 			return -1
@@ -531,13 +557,34 @@ func (r *r2Remote) readListedManifest(ctx context.Context, namespace, id, etag s
 }
 
 func (r *r2Remote) PutManifest(ctx context.Context, m Manifest) error {
+	namespace, err := r.namespace(ctx, false)
+	if err != nil {
+		return err
+	}
+	if namespace != m.DeploymentID {
+		return errRemoteChanged
+	}
 	data, err := common.Marshal(m)
 	if err != nil {
 		return err
 	}
 	key := r.key(m.ID, ".json")
-	_, err = r.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &r.config.Bucket, Key: &key, Body: bytes.NewReader(data), ContentType: aws.String("application/json")})
-	return r2Error(err)
+	input := &s3.PutObjectInput{Bucket: &r.config.Bucket, Key: &key, Body: bytes.NewReader(data), ContentType: aws.String("application/json"), IfNoneMatch: aws.String("*")}
+	if previous, exists := r.manifests[m.ID]; exists {
+		if previous.etag == "" || !previous.manifest.sameArchive(m) {
+			return errRemoteChanged
+		}
+		input.IfNoneMatch, input.IfMatch = nil, &previous.etag
+	}
+	result, err := r.client.PutObject(ctx, input)
+	if err != nil {
+		return r2Error(err)
+	}
+	if r.manifests == nil {
+		r.manifests = map[string]listedManifest{}
+	}
+	r.manifests[m.ID] = listedManifest{etag: aws.ToString(result.ETag), manifest: m}
+	return nil
 }
 
 func (r *r2Remote) Upload(ctx context.Context, m Manifest, path string) error {
@@ -640,10 +687,26 @@ func (r *r2Remote) Download(ctx context.Context, m Manifest, path string) error 
 }
 func (r *r2Remote) Delete(ctx context.Context, m Manifest) (deleteResult, error) {
 	result := deleteResult{}
+	manifestTag, err := r.deletionVersion(ctx, m)
+	if err != nil {
+		return result, err
+	}
+	archiveTag := r.archives[m.ID]
+	if archiveTag == "" {
+		return result, errRemoteChanged
+	}
+	archiveKey := r.key(m.ID, ".archive")
+	if _, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &archiveKey, IfMatch: &archiveTag}); err != nil {
+		return result, r2Error(err)
+	}
 	// Delete the archive first. A remaining manifest is harmless and discoverable.
 	for _, extension := range []string{".archive", ".json"} {
 		key := r.key(m.ID, extension)
-		if _, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &r.config.Bucket, Key: &key}); err != nil {
+		tag := archiveTag
+		if extension == ".json" {
+			tag = manifestTag
+		}
+		if _, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &r.config.Bucket, Key: &key, IfMatch: &tag}); err != nil {
 			return result, r2Error(err)
 		}
 		if extension == ".archive" {
@@ -655,9 +718,42 @@ func (r *r2Remote) Delete(ctx context.Context, m Manifest) (deleteResult, error)
 	return result, nil
 }
 func (r *r2Remote) DeleteManifest(ctx context.Context, manifest Manifest) error {
+	tag, err := r.deletionVersion(ctx, manifest)
+	if err != nil {
+		return err
+	}
+	archiveKey := r.key(manifest.ID, ".archive")
+	if _, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &archiveKey}); !isMissing(err) {
+		if err != nil {
+			return r2Error(err)
+		}
+		return errRemoteChanged
+	}
 	key := r.key(manifest.ID, ".json")
-	_, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &r.config.Bucket, Key: &key})
+	_, err = r.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &r.config.Bucket, Key: &key, IfMatch: &tag})
 	return r2Error(err)
+}
+
+// Destructive operations require the exact manifest observed by this task.
+// Both HEAD and conditional DELETE are needed: a changed manifest must stop
+// archive deletion, and a change after HEAD must still protect that object.
+func (r *r2Remote) deletionVersion(ctx context.Context, manifest Manifest) (string, error) {
+	previous, exists := r.manifests[manifest.ID]
+	if !exists || previous.etag == "" || previous.manifest != manifest {
+		return "", errRemoteChanged
+	}
+	namespace, err := r.namespace(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	if namespace != manifest.DeploymentID {
+		return "", errRemoteChanged
+	}
+	key := r.key(manifest.ID, ".json")
+	if _, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &key, IfMatch: &previous.etag}); err != nil {
+		return "", r2Error(err)
+	}
+	return previous.etag, nil
 }
 func (r *r2Remote) Abort(ctx context.Context, item multipartObject) error {
 	_, err := r.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: &r.config.Bucket, Key: &item.Key, UploadId: &item.ID})

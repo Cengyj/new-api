@@ -86,7 +86,7 @@ func (m *Manager) inventory(ctx context.Context, r remote, taskID string, config
 		if inv.Namespace != "" {
 			maps.DeleteFunc(state.PendingManifestDeletes, func(id string, original Manifest) bool {
 				file, listed := inv.manifests[id]
-				return !listed || original.DeploymentID != inv.Namespace || file.manifest.ID != "" && file.manifest.SHA256 != original.SHA256
+				return !listed || original.DeploymentID != inv.Namespace || file.manifest.ID != "" && !file.manifest.sameArchive(original)
 			})
 		}
 		inv.uploads = state.Uploads

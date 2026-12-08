@@ -28,19 +28,20 @@ var ErrInvalidBackupLogSelection = errors.New("Invalid backup log selection")
 var errBackupTaskNotFound = errors.New("Backup task was not found")
 
 type Manager struct {
-	projectionMu    sync.Mutex
-	store           *Store
-	engine          Engine
-	lifecycle       RestoreLifecycle
-	remoteFactory   func(Config, string, func() error) (remote, error)
-	wake            chan struct{}
-	mu              sync.Mutex
-	cancel          context.CancelFunc
-	activeCancel    context.CancelFunc
-	activeRevision  int64
-	started, closed bool
-	wg              sync.WaitGroup
-	recoveryRetryAt time.Time
+	projectionMu      sync.Mutex
+	projectionRetryAt time.Time // Protected by projectionMu.
+	store             *Store
+	engine            Engine
+	lifecycle         RestoreLifecycle
+	remoteFactory     func(Config, string, func() error) (remote, error)
+	wake              chan struct{}
+	mu                sync.Mutex
+	cancel            context.CancelFunc
+	activeCancel      context.CancelFunc
+	activeRevision    int64
+	started, closed   bool
+	wg                sync.WaitGroup
+	recoveryRetryAt   time.Time
 }
 
 func NewManager(dir string, engine Engine, lifecycle RestoreLifecycle) (*Manager, error) {
@@ -132,6 +133,7 @@ func (m *Manager) SaveConfig(input ConfigInput) (Config, error) {
 			if state.Tasks[i].Status == "pending" {
 				refresh = refresh || (config.Enabled && !state.Tasks[i].Manual && state.Tasks[i].Type == TaskInventory)
 				state.Tasks[i].Status = "failed"
+				state.Tasks[i].ProjectionPending = true
 				state.Tasks[i].Phase = "failed"
 				state.Tasks[i].Error = "Backup settings changed or R2 backups were disabled"
 				state.Tasks[i].UpdatedAt = time.Now().Unix()
@@ -245,6 +247,7 @@ func (m *Manager) TestConnection(ctx context.Context, input ConfigInput) error {
 	if err != nil {
 		return err
 	}
+	defer r.Close()
 	return r.Test(ctx)
 }
 func (m *Manager) ListBuckets(ctx context.Context, input ConfigInput) ([]string, bool, error) {
@@ -252,6 +255,7 @@ func (m *Manager) ListBuckets(ctx context.Context, input ConfigInput) ([]string,
 	if err != nil {
 		return nil, false, err
 	}
+	defer r.Close()
 	return r.Buckets(ctx)
 }
 
@@ -289,7 +293,10 @@ func (m *Manager) remoteFor(ctx context.Context, config Config) (remote, error) 
 	if err != nil {
 		return nil, err
 	}
-	guard := func() error { return m.checkConfig(ctx, config, false) }
+	// HTTP requests own cancellation. A probe's bounded cleanup context may
+	// outlive its task, but it must still obey the committed revision and switch.
+	policyCtx := context.WithoutCancel(ctx)
+	guard := func() error { return m.checkConfig(policyCtx, config, false) }
 	if err = checkOperation(ctx, state, config, false); err != nil {
 		return nil, err
 	}
@@ -318,7 +325,7 @@ func appendTask(state *controlState, kind, backupID string) Task {
 // Finished preflights can still be confirmed. A restore also owns its task
 // receipt until recovery is final and its independent progress cookie expires.
 func (state *controlState) canClearTaskLog(task Task, now int64) bool {
-	if !task.terminal() {
+	if !task.terminal() || task.ProjectionPending {
 		return false
 	}
 	if preflight, ok := state.Preflights[task.ID]; ok && preflight.ExpiresAt > now && preflight.Revision == state.Config.Revision {
@@ -476,6 +483,7 @@ func (m *Manager) execute(ctx context.Context, task Task, config Config) error {
 	if err != nil {
 		return err
 	}
+	defer r.Close()
 	if task.Type == TaskInventory || task.Type == TaskCleanup && config.Enabled && config.RetentionDays != nil {
 		if err = m.invalidateBucketUsage(ctx, config); err != nil {
 			return err

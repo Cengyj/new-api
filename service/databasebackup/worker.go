@@ -102,7 +102,31 @@ func (m *Manager) runNext(ctx context.Context) time.Time {
 		return time.Now()
 	}
 	now := time.Now()
+	var projections []Task
+	for _, task := range state.Tasks {
+		if task.ProjectionPending {
+			projections = append(projections, task)
+		}
+	}
+	var projectionDeadline time.Time
+	if len(projections) != 0 {
+		m.projectionMu.Lock()
+		projectionDeadline = m.projectionRetryAt
+		if !projectionDeadline.After(now) {
+			// Only a scheduled retry advances the deadline. Unrelated task
+			// notifications must never postpone an older unacknowledged receipt.
+			m.projectionRetryAt = now.Add(time.Minute)
+		}
+		m.projectionMu.Unlock()
+		if !projectionDeadline.After(now) {
+			m.projectTasks(projections...)
+			return time.Now()
+		}
+	}
 	deadline := nextWork(state, now)
+	if !projectionDeadline.IsZero() && (deadline.IsZero() || projectionDeadline.Before(deadline)) {
+		deadline = projectionDeadline
+	}
 	var expiry time.Time
 	for _, preflight := range state.Preflights {
 		at := time.Unix(preflight.ExpiresAt, 0)
@@ -218,6 +242,7 @@ func (m *Manager) finishTask(task Task, err error) error {
 					}
 				}
 			}
+			current.ProjectionPending = current.terminal()
 			receipt = *current
 			return nil
 		}

@@ -27,7 +27,7 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 			return common.NewMessage("Daily backup upload limit reached ({{used}}/{{limit}})", map[string]any{"used": used, "limit": config.DailyLimit})
 		}
 		if pending := state.reservedUploads(id, now); pending >= config.DailyLimit-used {
-			return common.NewMessage("Upload quota is reserved for unverified backups at another destination ({{pending}} pending)", map[string]any{"pending": pending})
+			return common.NewMessage("Upload quota is reserved for unverified backups ({{pending}} pending)", map[string]any{"pending": pending})
 		}
 	}
 	info, err := m.engine.Probe(ctx)
@@ -168,7 +168,8 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 		if err := checkOperation(ctx, *state, config, false); err != nil {
 			return err
 		}
-		state.Uploads[manifest.ID] = uploadIntent{Manifest: manifest, Bucket: config.Bucket, Prefix: config.Prefix, AccountID: config.AccountID, Jurisdiction: config.Jurisdiction, Path: path, Attempts: 1, RetryAt: time.Now().Unix() + 60}
+		now := time.Now().Unix()
+		state.Uploads[manifest.ID] = uploadIntent{Manifest: manifest, Bucket: config.Bucket, Prefix: config.Prefix, AccountID: config.AccountID, Jurisdiction: config.Jurisdiction, Path: path, Attempts: 1, ReservedAt: now, RetryAt: now + 60}
 		// A failed multipart request may still have stored bytes remotely.
 		state.CapacityKnown = false
 		return nil

@@ -133,6 +133,15 @@ func (tx *maintenanceTransaction) Rollback() error {
 	return tx.committer.Rollback()
 }
 
+// An independently configured log connection can alias the primary through a
+// different hostname or role. Fence all such same-engine pools conservatively.
+func additionalRestoreLogPool() (*sql.DB, error) {
+	if LOG_DB == nil || LOG_DB == DB || !common.UsingLogDatabase(common.MainDatabaseType()) {
+		return nil, nil
+	}
+	return LOG_DB.DB()
+}
+
 // CheckMainDatabaseDrained additionally catches rows/transactions obtained
 // through database/sql which outlive a GORM callback.
 func CheckMainDatabaseDrained() error {
@@ -145,6 +154,13 @@ func CheckMainDatabaseDrained() error {
 	}
 	if active := sqlDB.Stats().InUse; active != 0 {
 		return fmt.Errorf("main database still has %d active connections", active)
+	}
+	logPool, err := additionalRestoreLogPool()
+	if err != nil {
+		return err
+	}
+	if logPool != nil && logPool.Stats().InUse != 0 {
+		return errors.New("log database still has active connections")
 	}
 	return nil
 }
@@ -181,6 +197,16 @@ func ReopenMainDatabase(ctx context.Context) error {
 	}
 	if err := CheckMainDatabaseDrained(); err != nil {
 		return err
+	}
+	logPool, err := additionalRestoreLogPool()
+	if err != nil {
+		return err
+	}
+	if logPool != nil {
+		// All log sessions have drained. Discard their driver connections
+		// without needing a live independent log server to reopen the gateway.
+		logPool.SetMaxIdleConns(0)
+		logPool.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
 	}
 	fresh, dbType, err := chooseDB("SQL_DSN", false)
 	if err != nil {

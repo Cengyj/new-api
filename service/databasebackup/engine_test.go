@@ -2,6 +2,8 @@ package databasebackup
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"net/url"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"github.com/glebarez/sqlite"
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/shirou/gopsutil/disk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -431,6 +435,186 @@ func TestEngineCleansInterruptedIsolatedPreflightFromDurableMarker(t *testing.T)
 			}
 			assert.Zero(t, count)
 		})
+	}
+}
+
+// Keep real database sessions while injecting failures at the command boundary.
+type engineFaultConnector struct {
+	driver.Connector
+	beforeExec func(context.Context, string) error
+	afterExec  func(string) error
+}
+
+func (c engineFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	connection, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return engineFaultConnection{Conn: connection, beforeExec: c.beforeExec, afterExec: c.afterExec}, nil
+}
+
+type engineFaultConnection struct {
+	driver.Conn
+	beforeExec func(context.Context, string) error
+	afterExec  func(string) error
+}
+
+func (c engineFaultConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.beforeExec != nil {
+		if err := c.beforeExec(ctx, query); err != nil {
+			return nil, err
+		}
+	}
+	connection, ok := c.Conn.(driver.ExecerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	result, err := connection.ExecContext(ctx, query, args)
+	if err == nil && c.afterExec != nil {
+		err = c.afterExec(query)
+	}
+	return result, err
+}
+
+func (c engineFaultConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	connection, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	return connection.QueryContext(ctx, query, args)
+}
+
+func engineNetworkConnector(t *testing.T, dialect string) driver.Connector {
+	t.Helper()
+	if dialect == "mysql" {
+		config, err := mysqlDriver.ParseDSN(os.Getenv("SQL_DSN"))
+		require.NoError(t, err)
+		connector, err := mysqlDriver.NewConnector(config)
+		require.NoError(t, err)
+		return connector
+	}
+	config, err := pgx.ParseConfig(os.Getenv("SQL_DSN"))
+	require.NoError(t, err)
+	config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	return stdlib.GetConnector(*config)
+}
+
+func TestEnginePreflightRetainsMarkerWhenCreateAcknowledgementIsLost(t *testing.T) {
+	for _, dialect := range []string{"mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db, engine := engineFixture(t, dialect)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			info, err := engine.Probe(ctx)
+			require.NoError(t, err)
+			directory := t.TempDir()
+			var markerPath string
+			var marker enginePreflightMarker
+			pool := sql.OpenDB(engineFaultConnector{Connector: engineNetworkConnector(t, dialect), afterExec: func(query string) error {
+				if !strings.HasPrefix(query, "CREATE DATABASE ") {
+					return nil
+				}
+				markers, err := filepath.Glob(filepath.Join(directory, ".engine-preflight-*.json"))
+				require.NoError(t, err)
+				require.Len(t, markers, 1)
+				markerPath = markers[0]
+				data, err := os.ReadFile(markerPath)
+				require.NoError(t, err)
+				require.NoError(t, common.Unmarshal(data, &marker))
+				return errors.New("injected lost CREATE DATABASE acknowledgement")
+			}})
+			defer pool.Close()
+			var dialectWithLostResponse gorm.Dialector
+			if dialect == "mysql" {
+				dialectWithLostResponse = mysql.New(mysql.Config{Conn: pool})
+			} else {
+				dialectWithLostResponse = postgres.New(postgres.Config{Conn: pool, PreferSimpleProtocol: true})
+			}
+			interrupted, err := gorm.Open(dialectWithLostResponse, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			require.NoError(t, err)
+			model.DB = interrupted
+			defer func() { model.DB = db }()
+			originalPool, err := db.DB()
+			require.NoError(t, err)
+			defer func() {
+				if marker.Database != "" {
+					assert.NoError(t, dropPreflightDatabase(context.Background(), originalPool, info.Engine, marker.Database))
+				}
+			}()
+			path := filepath.Join(directory, "unused.archive")
+			if dialect == "mysql" {
+				err = preflightMySQLRestore(ctx, path, info)
+			} else {
+				err = preflightPostgresRestore(ctx, path, "unused-client", info)
+			}
+			require.Error(t, err)
+			require.NotEmpty(t, marker.Database, "the real server committed CREATE before its acknowledgement was lost")
+			model.DB = db
+			var count int64
+			query := "SELECT COUNT(*) FROM pg_database WHERE datname=?"
+			if dialect == "mysql" {
+				query = "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?"
+			}
+			require.NoError(t, db.Raw(query, marker.Database).Scan(&count).Error)
+			assert.Equal(t, int64(1), count)
+			require.FileExists(t, markerPath, "an unknown CREATE outcome must retain durable cleanup evidence")
+			require.NoError(t, CleanupEnginePreflights(ctx, directory))
+			require.NoError(t, db.Raw(query, marker.Database).Scan(&count).Error)
+			assert.Zero(t, count)
+			assert.NoFileExists(t, markerPath)
+			require.NoError(t, CleanupEnginePreflights(ctx, directory), "cleanup is safe to repeat")
+			assert.Zero(t, pool.Stats().InUse)
+		})
+	}
+}
+
+func TestEngineWriteProbeDiscardsSessionWhenTemporaryTableCleanupFails(t *testing.T) {
+	for _, dialect := range []string{"mysql", "postgres"} {
+		for _, failure := range []string{"drop failed", "create response lost"} {
+			t.Run(dialect+"/"+failure, func(t *testing.T) {
+				_, _ = engineFixture(t, dialect)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				var table string
+				cleanupBounded := false
+				pool := sql.OpenDB(engineFaultConnector{
+					Connector: engineNetworkConnector(t, dialect),
+					beforeExec: func(ctx context.Context, query string) error {
+						if strings.HasPrefix(query, "DROP TABLE ") {
+							_, cleanupBounded = ctx.Deadline()
+							return errors.New("injected unavailable cleanup connection")
+						}
+						return nil
+					},
+					afterExec: func(query string) error {
+						if name, ok := strings.CutPrefix(query, "CREATE TEMPORARY TABLE "); ok {
+							table, _, _ = strings.Cut(name, " (")
+							if failure == "create response lost" {
+								return errors.New("injected lost CREATE TEMPORARY TABLE acknowledgement")
+							}
+						}
+						return nil
+					},
+				})
+				defer pool.Close()
+				pool.SetMaxOpenConns(1)
+				pool.SetMaxIdleConns(1)
+				err := verifyRestoredDatabaseWrite(ctx, pool, common.DatabaseType(dialect))
+				if failure == "create response lost" {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+				require.NotEmpty(t, table)
+				assert.True(t, cleanupBounded, "a failed probe cleanup cannot block restore indefinitely")
+				var value int
+				require.NoError(t, pool.QueryRowContext(ctx, "SELECT 1").Scan(&value))
+				assert.Equal(t, 1, value, "the pool remains usable after discarding the probe session")
+				err = pool.QueryRowContext(ctx, "SELECT value FROM "+table).Scan(&value)
+				require.Error(t, err, "temporary probe state must not survive in the pooled session")
+				assert.Zero(t, pool.Stats().InUse)
+			})
+		}
 	}
 }
 

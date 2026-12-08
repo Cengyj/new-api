@@ -238,13 +238,22 @@ func GetDatabaseRestorePreflight(c *gin.Context) {
 	if manager == nil {
 		return
 	}
-	task, err := manager.Task(c.Param("id"))
+	task, taskErr := manager.Task(c.Param("id"))
+	if taskErr == nil && (task.Status == "pending" || task.Status == "running") {
+		common.ApiSuccess(c, gin.H{"task": task})
+		return
+	}
+	restore, found, err := manager.RestoreTaskForPreflight(c.Param("id"))
 	if err != nil {
 		databaseBackupError(c, err)
 		return
 	}
-	if task.Status == "pending" || task.Status == "running" {
-		common.ApiSuccess(c, gin.H{"task": task})
+	if found {
+		common.ApiSuccess(c, gin.H{"task": restore})
+		return
+	}
+	if taskErr != nil {
+		databaseBackupError(c, taskErr)
 		return
 	}
 	preflight, err := manager.Preflight(c.Param("id"))

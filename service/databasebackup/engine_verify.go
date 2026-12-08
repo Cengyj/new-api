@@ -3,10 +3,12 @@ package databasebackup
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/google/uuid"
@@ -44,10 +46,21 @@ func verifyRestoredDatabaseWrite(ctx context.Context, db *sql.DB, engine common.
 		quote = '`'
 	}
 	name := quoteDatabaseIdentifier("newapi_restore_probe_"+strings.ReplaceAll(uuid.NewString(), "-", ""), quote)
+	// Register cleanup before CREATE: a failed acknowledgement can still leave
+	// the temporary table in this physical session.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if _, err := connection.ExecContext(cleanupCtx, "DROP TABLE "+name); err != nil {
+			// This table belongs only to the probe connection. Closing its
+			// physical session removes it even if DROP was not acknowledged;
+			// never put a session with an unknown cleanup result back in the pool.
+			_ = connection.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
 	if _, err = connection.ExecContext(ctx, "CREATE TEMPORARY TABLE "+name+" (value integer NOT NULL)"); err != nil {
 		return engineDatabaseError("The restored database failed its write check", err)
 	}
-	defer connection.ExecContext(context.WithoutCancel(ctx), "DROP TABLE "+name)
 	if _, err = connection.ExecContext(ctx, "INSERT INTO "+name+" (value) VALUES (1)"); err != nil {
 		return engineDatabaseError("The restored database failed its write check", err)
 	}

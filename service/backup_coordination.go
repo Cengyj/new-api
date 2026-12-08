@@ -84,6 +84,9 @@ type DatabaseRestoreLifecycle struct {
 	local         backupNodeState
 	cluster       backupClusterState
 	started       bool
+	closed        bool
+	stop          context.CancelFunc
+	stopped       chan struct{}
 	ReloadPlugins func(context.Context) error
 }
 
@@ -134,29 +137,81 @@ func (lifecycle *DatabaseRestoreLifecycle) load() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err == nil {
-		if err := common.Unmarshal(data, &lifecycle.local); err != nil {
-			return errors.New("backup node state is unreadable; refusing to start database writers")
+	fresh := errors.Is(err, os.ErrNotExist)
+	if fresh {
+		// A missing identity on an existing volume is damage, not enrollment.
+		// Inspect before writing anything, including a replacement signing key.
+		entries, err := os.ReadDir(lifecycle.dir)
+		if err != nil {
+			return err
 		}
-		if lifecycle.local.NodeID == "" || lifecycle.local.StorageID == "" {
-			return errors.New("backup node identity is invalid")
+		for _, entry := range entries {
+			if entry.Name() != "node.lock" {
+				return errors.New("backup node identity is missing from an existing coordination volume")
+			}
 		}
-	} else {
+		for _, name := range []string{"control/state.sqlite", "control/credential.key", "latest", "work"} {
+			if _, err := os.Lstat(filepath.Join(lifecycle.dir, "..", name)); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("backup node identity is missing from an existing backup volume")
+			}
+		}
 		nodeID := strings.TrimSpace(os.Getenv("BACKUP_NODE_ID"))
 		if nodeID == "" {
-			if lifecycle.controlURL != "" {
+			if !lifecycle.IsExecutor() {
 				return errors.New("BACKUP_NODE_ID must be configured on a participating node")
 			}
 			nodeID = "backup-" + uuid.NewString()
 		}
 		lifecycle.local = backupNodeState{NodeID: nodeID, StorageID: uuid.NewString(), Phase: "open"}
-		if err := writeBackupCoordinationFile(markerPath, lifecycle.local); err != nil {
-			return err
-		}
+	} else if err := common.Unmarshal(data, &lifecycle.local); err != nil {
+		return errors.New("backup node state is unreadable; refusing to start database writers")
+	}
+	if lifecycle.local.NodeID == "" || len(lifecycle.local.NodeID) > 128 || lifecycle.local.StorageID == "" || len(lifecycle.local.StorageID) > 64 {
+		return errors.New("backup node identity is invalid")
+	}
+	switch lifecycle.local.Phase {
+	case "open", "draining", "frozen", "closed", "reloaded":
+	default:
+		return errors.New("backup node phase is invalid; refusing to start database writers")
 	}
 	if configured := strings.TrimSpace(os.Getenv("BACKUP_NODE_ID")); configured != "" && configured != lifecycle.local.NodeID {
 		return errors.New("BACKUP_NODE_ID does not match the persistent node identity")
 	}
+
+	membershipPath := filepath.Join(lifecycle.dir, "members.json")
+	if lifecycle.IsExecutor() && !fresh {
+		data, err := os.ReadFile(membershipPath)
+		if err != nil {
+			return errors.New("backup membership state is unavailable; preserve and recover the original coordination volume")
+		}
+		if err := common.Unmarshal(data, &lifecycle.cluster); err != nil {
+			return errors.New("backup membership state is unreadable")
+		}
+		switch lifecycle.cluster.Phase {
+		case "open", "freeze", "close", "reload":
+		default:
+			return errors.New("backup membership phase is invalid")
+		}
+		member, ok := lifecycle.cluster.Members[lifecycle.local.NodeID]
+		if !ok || member.NodeID != lifecycle.local.NodeID || member.StorageID != lifecycle.local.StorageID {
+			return errors.New("backup executor identity does not match its original membership")
+		}
+		for id, member := range lifecycle.cluster.Members {
+			if id == "" || member.NodeID != id || member.StorageID == "" {
+				return errors.New("backup membership contains an invalid node identity")
+			}
+		}
+		if lifecycle.cluster.Epoch < lifecycle.local.Epoch || lifecycle.cluster.Revision < lifecycle.local.Revision ||
+			(lifecycle.cluster.Epoch == 0 && lifecycle.cluster.Phase != "open") ||
+			(lifecycle.cluster.Epoch > 0 && lifecycle.cluster.OperationID == "") {
+			return errors.New("backup membership generation is invalid")
+		}
+	} else if !lifecycle.IsExecutor() {
+		if _, err := os.Lstat(membershipPath); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("an executor coordination volume cannot be used by a participating node")
+		}
+	}
+
 	// Readiness is process-local; it is never inherited from an earlier boot.
 	lifecycle.local.Ready, lifecycle.local.LastSeenAt = false, 0
 	if os.Getenv("NODE_NAME") == "" {
@@ -171,13 +226,13 @@ func (lifecycle *DatabaseRestoreLifecycle) load() error {
 	}
 	tokenPath := os.Getenv("BACKUP_NODE_TOKEN_FILE")
 	if tokenPath == "" {
-		if lifecycle.controlURL != "" {
+		if !lifecycle.IsExecutor() {
 			return errors.New("BACKUP_NODE_TOKEN_FILE is required for a participating node")
 		}
 		tokenPath = filepath.Join(lifecycle.dir, "node-token")
 	}
 	info, err := os.Lstat(tokenPath)
-	if errors.Is(err, os.ErrNotExist) && lifecycle.controlURL == "" {
+	if errors.Is(err, os.ErrNotExist) && lifecycle.IsExecutor() && fresh {
 		key := make([]byte, 32)
 		if _, err := rand.Read(key); err != nil {
 			return err
@@ -193,34 +248,46 @@ func (lifecycle *DatabaseRestoreLifecycle) load() error {
 		if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 			return err
 		}
-		info, err = os.Lstat(tokenPath)
-	}
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return errors.New("backup node token file must be a private regular file")
-	}
-	secret, err := os.ReadFile(tokenPath)
-	if err != nil {
-		return err
-	}
-	lifecycle.token = strings.TrimSpace(string(secret))
-	if len(lifecycle.token) < 32 {
-		return errors.New("backup node token must have at least 32 characters")
-	}
-	if lifecycle.controlURL == "" {
-		data, err := os.ReadFile(filepath.Join(lifecycle.dir, "members.json"))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		directory, err := os.Open(filepath.Dir(tokenPath))
+		if err != nil {
 			return err
 		}
-		if err == nil {
-			if err := common.Unmarshal(data, &lifecycle.cluster); err != nil {
-				return errors.New("backup membership state is unreadable")
-			}
+		syncErr = directory.Sync()
+		closeErr = directory.Close()
+		if err := errors.Join(syncErr, closeErr); err != nil {
+			return err
 		}
-		if lifecycle.cluster.Members == nil {
-			lifecycle.cluster.Members = make(map[string]backupNodeState)
+		info, err = os.Lstat(tokenPath)
+	}
+	if errors.Is(err, os.ErrNotExist) && lifecycle.IsExecutor() && !fresh {
+		// A healthy database may still serve, and local crash compensation must
+		// remain possible. New restoration and all remote acknowledgements are
+		// disabled until the original key is restored; never generate a new key.
+		lifecycle.token = ""
+	} else {
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			return errors.New("backup node token file must be a private regular file")
+		}
+		secret, err := os.ReadFile(tokenPath)
+		if err != nil {
+			return err
+		}
+		lifecycle.token = strings.TrimSpace(string(secret))
+		if len(lifecycle.token) < 32 {
+			return errors.New("backup node token must have at least 32 characters")
+		}
+	}
+	if fresh {
+		if err := writeBackupCoordinationFile(markerPath, lifecycle.local); err != nil {
+			return err
+		}
+	}
+	if lifecycle.IsExecutor() {
+		if fresh {
+			lifecycle.cluster = backupClusterState{Phase: "open", Members: make(map[string]backupNodeState)}
 		}
 		if lifecycle.cluster.RetiredStorage == nil {
 			lifecycle.cluster.RetiredStorage = make(map[string]bool)
@@ -233,9 +300,6 @@ func (lifecycle *DatabaseRestoreLifecycle) load() error {
 		}
 		now := time.Now().Unix()
 		maps.DeleteFunc(lifecycle.cluster.HeartbeatNonces, func(_ string, expiry int64) bool { return expiry <= now })
-		if lifecycle.cluster.Phase == "" {
-			lifecycle.cluster.Phase = "open"
-		}
 		lifecycle.cluster.Members[lifecycle.local.NodeID] = lifecycle.local
 		if err := lifecycle.saveClusterLocked(); err != nil {
 			return err
@@ -311,7 +375,21 @@ func (lifecycle *DatabaseRestoreLifecycle) commandLocked() backupNodeCommand {
 
 func (lifecycle *DatabaseRestoreLifecycle) IsExecutor() bool { return lifecycle.controlURL == "" }
 
-func (lifecycle *DatabaseRestoreLifecycle) Close() error { return lifecycle.lock.Unlock() }
+func (lifecycle *DatabaseRestoreLifecycle) Close() error {
+	lifecycle.mu.Lock()
+	lifecycle.closed = true
+	stop, stopped := lifecycle.stop, lifecycle.stopped
+	lifecycle.mu.Unlock()
+	if stop != nil {
+		stop()
+		<-stopped
+	}
+	// No polling command may write the volume after another process takes it.
+	lifecycle.localMu.Lock()
+	defer lifecycle.localMu.Unlock()
+	lifecycle.client.CloseIdleConnections()
+	return lifecycle.lock.Unlock()
+}
 
 // BeforeDatabaseStartup runs before InitDB/AutoMigrate. A new or restarting
 // remote process never infers permission to write from an unavailable executor.
@@ -380,7 +458,17 @@ func (lifecycle *DatabaseRestoreLifecycle) MarkStarted() {
 }
 
 func (lifecycle *DatabaseRestoreLifecycle) Start(ctx context.Context) {
+	lifecycle.mu.Lock()
+	if lifecycle.closed || lifecycle.stop != nil {
+		lifecycle.mu.Unlock()
+		return
+	}
+	ctx, lifecycle.stop = context.WithCancel(ctx)
+	lifecycle.stopped = make(chan struct{})
+	stopped := lifecycle.stopped
+	lifecycle.mu.Unlock()
 	go func() {
+		defer close(stopped)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -463,6 +551,10 @@ func rejectBackupHeartbeat(writer http.ResponseWriter, request *http.Request, re
 
 func (lifecycle *DatabaseRestoreLifecycle) ServeHeartbeat(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Cache-Control", "no-store")
+	if lifecycle.token == "" {
+		http.Error(writer, "backup node signing key is unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if !lifecycle.IsExecutor() || request.Method != http.MethodPost || request.URL.EscapedPath() != backupHeartbeatPath || request.URL.RawQuery != "" {
 		rejectBackupHeartbeat(writer, request, "invalid endpoint")
 		return
@@ -506,6 +598,10 @@ func (lifecycle *DatabaseRestoreLifecycle) ServeHeartbeat(writer http.ResponseWr
 	}
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
+	if lifecycle.closed {
+		http.Error(writer, "backup coordination is shutting down", http.StatusServiceUnavailable)
+		return
+	}
 	// Membership and replay protection are one durable acknowledgement. Never
 	// publish success if the nonce cannot be persisted across executor restarts.
 	now = time.Now().Unix()
@@ -634,6 +730,9 @@ func (lifecycle *DatabaseRestoreLifecycle) Ready(ctx context.Context) error {
 	}
 	if !lifecycle.IsExecutor() {
 		return common.NewMessage("Database restoration must run on the fixed backup executor")
+	}
+	if lifecycle.token == "" {
+		return common.NewMessage("Database restore coordination is unavailable: restore the original node signing key")
 	}
 	if err := lifecycle.VerifyRegisteredDatabaseNodes(ctx); err != nil {
 		return err

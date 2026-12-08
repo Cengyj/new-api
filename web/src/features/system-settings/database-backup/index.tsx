@@ -145,6 +145,7 @@ function DatabaseBackupContent(props: { accountScope: string }) {
       {restore && (
         <RestoreBackupDialog
           initial={restore}
+          onRefresh={refreshStatus}
           onClose={() => {
             setRestore(null)
             void refreshStatus()

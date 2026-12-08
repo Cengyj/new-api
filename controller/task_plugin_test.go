@@ -1270,6 +1270,73 @@ func TestTaskPluginRuntimeSurvivesDatabaseSyncFailure(t *testing.T) {
 	assert.Contains(t, response.Data.LastRebuild.Error, "sync task plugins")
 }
 
+func TestDatabaseRestorePluginReloadRejectsIncompleteGeneration(t *testing.T) {
+	for _, failure := range []string{"compile", "routing"} {
+		t.Run(failure, func(t *testing.T) {
+			database, dialect := openTaskDialectDatabase(t, &model.TaskPlugin{}, &model.SystemTask{})
+			oldDB, oldType := model.DB, common.MainDatabaseType()
+			model.DB = database
+			common.SetMainDatabaseType(dialect)
+			previousRegistry := jsplugin.DefaultRegistry
+			jsplugin.DefaultRegistry = jsplugin.NewRegistry()
+			taskPluginSyncState.Lock()
+			previousHashes, previousErrors, previousRebuild := taskPluginSyncState.hashes, taskPluginSyncState.errors, taskPluginSyncState.lastRebuild
+			taskPluginSyncState.hashes, taskPluginSyncState.errors = map[string]string{}, map[string]string{}
+			taskPluginSyncState.lastRebuild = taskPluginRebuildOutcome{}
+			taskPluginSyncState.Unlock()
+			t.Cleanup(func() {
+				model.DB = oldDB
+				common.SetMainDatabaseType(oldType)
+				jsplugin.DefaultRegistry = previousRegistry
+				taskPluginSyncState.Lock()
+				taskPluginSyncState.hashes, taskPluginSyncState.errors, taskPluginSyncState.lastRebuild = previousHashes, previousErrors, previousRebuild
+				taskPluginSyncState.Unlock()
+			})
+			key := "restore-plugin"
+			for _, plugin := range []model.TaskPlugin{
+				{Key: key, APIVersion: 1, Version: "1.0.0", Source: model.LongText(taskPluginControllerModelSource(key, "1.0.0", "restore-v1")), SourceHash: "restore-v1", Enabled: true},
+				{Key: "restore-owner", APIVersion: 1, Version: "1.0.0", Source: model.LongText(taskPluginControllerModelSource("restore-owner", "1.0.0", "owned-model")), SourceHash: "restore-owner", Enabled: true},
+			} {
+				require.NoError(t, model.SaveTaskPlugin(&plugin))
+			}
+			require.NoError(t, SyncTaskPluginsOnceContext(t.Context()))
+			incumbent, found := jsplugin.DefaultRegistry.Get(key)
+			require.True(t, found)
+			source := taskPluginControllerModelSource(key, "2.0.0", "OWNED-MODEL")
+			if failure == "compile" {
+				source = "export const meta = {;"
+			}
+			require.NoError(t, model.SaveTaskPlugin(&model.TaskPlugin{
+				Key: key, APIVersion: 1, Version: "2.0.0", Source: model.LongText(source), SourceHash: "restored-v2", Enabled: true,
+			}))
+			require.NoError(t, model.ActivateTaskPlugin(key, "2.0.0"))
+			require.NoError(t, SyncTaskPluginsOnceContext(t.Context()), "ordinary hot sync keeps the serving generation available")
+			active, found := jsplugin.DefaultRegistry.Get(key)
+			require.True(t, found)
+			assert.Same(t, incumbent, active)
+			require.EqualError(t, ReloadTaskPluginsAfterRestore(t.Context()), "Failed to load plugins", "a restore must not commit while the pre-restore plugin still serves")
+			assert.Contains(t, service.NodeSyncStates()[model.SyncTopicPlugins].Errors, key)
+
+			// A rollback restores the previous enabled version. Its strict reload
+			// must clear the failure and complete without reusing the rejected row.
+			require.NoError(t, model.ActivateTaskPlugin(key, "1.0.0"))
+			require.NoError(t, ReloadTaskPluginsAfterRestore(t.Context()))
+			active, found = jsplugin.DefaultRegistry.Get(key)
+			require.True(t, found)
+			assert.Equal(t, "1.0.0", active.Meta.Version)
+			assert.Empty(t, service.NodeSyncStates()[model.SyncTopicPlugins].Errors)
+			require.NoError(t, model.SaveTaskPlugin(&model.TaskPlugin{
+				Key: key, APIVersion: 1, Version: "3.0.0", Source: model.LongText(taskPluginControllerModelSource(key, "3.0.0", "restore-v3")), SourceHash: "restored-v3", Enabled: true,
+			}))
+			require.NoError(t, model.ActivateTaskPlugin(key, "3.0.0"))
+			require.NoError(t, ReloadTaskPluginsAfterRestore(t.Context()))
+			active, found = jsplugin.DefaultRegistry.Get(key)
+			require.True(t, found)
+			assert.Equal(t, "3.0.0", active.Meta.Version, "a later valid restored generation can still load")
+		})
+	}
+}
+
 func TestSyncTaskPluginsCachesRejectedDesiredSourceWithoutLosingIncumbent(t *testing.T) {
 	setupTaskPluginControllerTest(t)
 	pluginKey := "sync-retained-plugin"

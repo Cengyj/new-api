@@ -331,27 +331,157 @@ func TestRestoreCoordinatorRetirementCLIRequiresStoppedExecutor(t *testing.T) {
 	assert.NotContains(t, opened.cluster.Members, "worker")
 }
 
+func TestRestoreCoordinatorRequiresOriginalNodeAndMembership(t *testing.T) {
+	for _, damaged := range []string{"missing node", "missing membership", "empty membership", "wrong local volume", "executor used as participant", "unknown node phase", "unknown cluster phase", "empty member identity"} {
+		t.Run(damaged, func(t *testing.T) {
+			lifecycle := restoreCoordinatorFixture(t)
+			require.NoError(t, lifecycle.Close())
+			nodePath := filepath.Join(lifecycle.dir, "node.json")
+			memberPath := filepath.Join(lifecycle.dir, "members.json")
+			switch damaged {
+			case "missing node":
+				require.NoError(t, os.Remove(nodePath))
+			case "missing membership":
+				require.NoError(t, os.Remove(memberPath))
+			case "empty membership":
+				require.NoError(t, os.WriteFile(memberPath, []byte("{}"), 0600))
+			case "wrong local volume":
+				lifecycle.local.StorageID = "other-volume"
+				require.NoError(t, lifecycle.saveLocalLocked())
+			case "executor used as participant":
+				t.Setenv("BACKUP_CONTROL_URL", "http://127.0.0.1:18080")
+				t.Setenv("BACKUP_NODE_TOKEN_FILE", filepath.Join(lifecycle.dir, "node-token"))
+			case "unknown node phase":
+				lifecycle.local.Phase = ""
+				require.NoError(t, lifecycle.saveLocalLocked())
+			case "unknown cluster phase":
+				lifecycle.cluster.Phase = ""
+				require.NoError(t, lifecycle.saveClusterLocked())
+			case "empty member identity":
+				lifecycle.cluster.Members["damaged"] = backupNodeState{}
+				require.NoError(t, lifecycle.saveClusterLocked())
+			}
+			nodeBefore, nodeErr := os.ReadFile(nodePath)
+			membersBefore, membersErr := os.ReadFile(memberPath)
+			restarted, err := NewDatabaseRestoreLifecycle(lifecycle.dir)
+			if restarted != nil {
+				require.NoError(t, restarted.Close())
+			}
+			assert.Error(t, err)
+			nodeAfter, err := os.ReadFile(nodePath)
+			assert.Equal(t, os.IsNotExist(nodeErr), os.IsNotExist(err))
+			assert.Equal(t, nodeBefore, nodeAfter)
+			membersAfter, err := os.ReadFile(memberPath)
+			assert.Equal(t, os.IsNotExist(membersErr), os.IsNotExist(err))
+			assert.Equal(t, membersBefore, membersAfter)
+		})
+	}
+}
+
+func TestRestoreCoordinatorMissingSigningKeyPreservesMembershipAndHealthyStartup(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	lifecycle.cluster.Members["member"] = backupNodeState{NodeID: "member", StorageID: "original-volume", Phase: "open"}
+	require.NoError(t, lifecycle.saveClusterLocked())
+	require.NoError(t, lifecycle.Close())
+	path := filepath.Join(lifecycle.dir, "node-token")
+	require.NoError(t, os.Remove(path))
+	restarted, err := NewDatabaseRestoreLifecycle(lifecycle.dir)
+	require.NoError(t, err)
+	defer restarted.Close()
+	assert.NoFileExists(t, path)
+	assert.Contains(t, restarted.cluster.Members, "member")
+	require.NoError(t, restarted.BeforeDatabaseStartup(t.Context()))
+	assert.Equal(t, common.MaintenanceOpen, common.BusinessWork.Status().Phase)
+	request := signedRestoreHeartbeat(t, lifecycle, lifecycle.cluster.Members["member"], time.Now(), strings.Repeat("3", 64))
+	result := httptest.NewRecorder()
+	restarted.ServeHeartbeat(result, request)
+	assert.Equal(t, http.StatusServiceUnavailable, result.Code)
+	if restarted.token == "" {
+		assert.ErrorContains(t, restarted.Ready(t.Context()), "coordination is unavailable")
+	}
+}
+
+func TestRestoreCoordinatorDrainsConfiguredLogConnection(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			oldGate, oldDB, oldLog := common.BusinessWork, model.DB, model.LOG_DB
+			oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			oldPath, oldMaster := common.SQLitePath, common.IsMasterNode
+			common.BusinessWork, common.IsMasterNode = common.NewWorkGate(), false
+			t.Cleanup(func() {
+				common.BusinessWork, model.DB, model.LOG_DB = oldGate, oldDB, oldLog
+				common.SQLitePath, common.IsMasterNode = oldPath, oldMaster
+				common.SetDatabaseTypes(oldType, oldLogType)
+			})
+			dsn := "local"
+			if engine == "sqlite" {
+				common.SQLitePath = filepath.Join(t.TempDir(), "main.sqlite") + "?_pragma=journal_mode(WAL)"
+			} else {
+				dsn = os.Getenv("TEST_BACKUP_" + strings.ToUpper(engine) + "_DSN")
+				if dsn == "" {
+					t.Skip("requires a disposable backup validation " + engine + " database")
+				}
+			}
+			t.Setenv("SQL_DSN", dsn)
+			t.Setenv("LOG_SQL_DSN", dsn)
+			require.NoError(t, model.OpenMainDatabase())
+			require.NoError(t, model.InitLogDB())
+			t.Cleanup(func() { require.NoError(t, model.CloseDB()) })
+			if engine != "sqlite" {
+				q := "SELECT DATABASE()"
+				if engine == "postgres" {
+					q = "SELECT current_database()"
+				}
+				var name string
+				require.NoError(t, model.DB.Raw(q).Scan(&name).Error)
+				require.True(t, strings.HasPrefix(name, "backup_validation") || strings.HasPrefix(name, "newapi_backup_"))
+			}
+			require.NoError(t, model.DB.Exec("CREATE TABLE backup_log_fence_test (id INTEGER PRIMARY KEY)").Error)
+			t.Cleanup(func() { require.NoError(t, model.DB.Exec("DROP TABLE backup_log_fence_test").Error) })
+			defer common.BusinessWork.Resume(1)
+			pool, err := model.LOG_DB.DB()
+			require.NoError(t, err)
+			conn, err := pool.Conn(t.Context())
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, common.BusinessWork.HoldOnStartup(1))
+			assert.Error(t, model.CheckMainDatabaseDrained(), "a checked-out log connection prevents the frozen acknowledgement")
+			require.NoError(t, conn.Close())
+			require.NoError(t, model.CheckMainDatabaseDrained())
+			assert.ErrorIs(t, model.LOG_DB.Exec("INSERT INTO backup_log_fence_test VALUES (1)").Error, common.ErrMaintenanceInProgress)
+			require.NoError(t, model.ReopenMainDatabase(common.MaintenanceContext(t.Context())))
+			require.NoError(t, common.BusinessWork.Resume(1))
+			require.NoError(t, model.LOG_DB.Exec("INSERT INTO backup_log_fence_test VALUES (1)").Error)
+			var count int
+			require.NoError(t, model.DB.Raw("SELECT COUNT(*) FROM backup_log_fence_test").Scan(&count).Error)
+			assert.Equal(t, 1, count)
+		})
+	}
+}
+
 func TestRestoreCoordinatorSQLiteFollowerClosesAndReopensReplacedFile(t *testing.T) {
 	lifecycle := restoreCoordinatorFixture(t)
 	t.Setenv("SQL_DSN", "")
+	t.Setenv("LOG_SQL_DSN", "local")
+	oldLog := model.LOG_DB
 	oldPath, oldMaster := common.SQLitePath, common.IsMasterNode
 	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	path := filepath.Join(t.TempDir(), "primary.sqlite")
 	common.SQLitePath, common.IsMasterNode = path+"?_pragma=journal_mode(WAL)", false
 	t.Cleanup(func() {
-		if pool, err := model.DB.DB(); err == nil {
-			_ = pool.Close()
-		}
+		require.NoError(t, model.CloseDB())
+		model.LOG_DB = oldLog
 		common.SQLitePath, common.IsMasterNode = oldPath, oldMaster
 		common.SetDatabaseTypes(oldType, oldLogType)
 	})
 	require.NoError(t, model.InitDB())
+	require.NoError(t, model.InitLogDB())
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuthFlow{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	user := model.User{Username: "before-overwrite", Password: "unused", AffCode: "before-overwrite", Quota: 40}
 	require.NoError(t, model.DB.Create(&user).Error)
 	archive := filepath.Join(filepath.Dir(path), "snapshot.sqlite")
 	require.NoError(t, model.DB.Exec("VACUUM INTO ?", archive).Error)
-	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 90).Error)
+	require.NoError(t, model.LOG_DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 90).Error)
 	lifecycle.controlURL = "https://executor.invalid"
 	command := backupNodeCommand{Epoch: 1, Revision: 1, OperationID: "sqlite-overwrite", Phase: "freeze"}
 	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
@@ -360,12 +490,89 @@ func TestRestoreCoordinatorSQLiteFollowerClosesAndReopensReplacedFile(t *testing
 	pool, err := model.DB.DB()
 	require.NoError(t, err)
 	require.Error(t, pool.Ping())
+	logPool, err := model.LOG_DB.DB()
+	require.NoError(t, err)
+	require.Error(t, logPool.Ping())
 	require.NoError(t, os.Rename(archive, path))
 	command.Phase, command.Revision, command.RedisNamespace = "reload", 3, "sqlite-replaced-1-3"
 	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
 	command.Phase, command.Revision = "open", 4
 	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
-	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	require.NoError(t, model.LOG_DB.First(&user, user.Id).Error)
 	assert.Equal(t, 40, user.Quota)
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 41).Error)
+}
+
+func TestRestoreCoordinatorMissingKeyKeepsUnfinishedRestoreFenced(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	command := backupNodeCommand{Epoch: 1, Revision: 1, OperationID: "pending-restore", Phase: "freeze"}
+	lifecycle.cluster.Epoch, lifecycle.cluster.Revision = command.Epoch, command.Revision
+	lifecycle.cluster.OperationID, lifecycle.cluster.Phase = command.OperationID, command.Phase
+	require.NoError(t, lifecycle.saveClusterLocked())
+	require.NoError(t, lifecycle.applyCommand(t.Context(), command))
+	require.NoError(t, lifecycle.Close())
+	require.NoError(t, os.Remove(filepath.Join(lifecycle.dir, "node-token")))
+	common.BusinessWork = common.NewWorkGate()
+	restarted, err := NewDatabaseRestoreLifecycle(lifecycle.dir)
+	require.NoError(t, err)
+	defer restarted.Close()
+	require.NoError(t, restarted.BeforeDatabaseStartup(t.Context()))
+	_, _, err = common.BusinessWork.Begin(t.Context())
+	assert.ErrorIs(t, err, common.ErrMaintenanceInProgress)
+	// An empty-key HMAC must never become a usable node credential.
+	node := backupNodeState{NodeID: "unsigned-member", StorageID: "other-volume", Phase: "open"}
+	request := signedRestoreHeartbeat(t, restarted, node, time.Now(), strings.Repeat("4", 64))
+	response := httptest.NewRecorder()
+	restarted.ServeHeartbeat(response, request)
+	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.NotContains(t, restarted.cluster.Members, node.NodeID)
+	assert.NoFileExists(t, filepath.Join(lifecycle.dir, "node-token"))
+}
+
+type stoppingBackupTransport struct {
+	started  chan struct{}
+	canceled chan struct{}
+	release  chan struct{}
+}
+
+func (transport *stoppingBackupTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	close(transport.started)
+	<-request.Context().Done()
+	close(transport.canceled)
+	<-transport.release
+	return nil, request.Context().Err()
+}
+
+func TestRestoreCoordinatorCloseRetainsVolumeUntilPollingStops(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	transport := &stoppingBackupTransport{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	defer func() {
+		select {
+		case <-transport.release:
+		default:
+			close(transport.release)
+		}
+	}()
+	lifecycle.controlURL = "http://127.0.0.1:1"
+	lifecycle.client = &http.Client{Transport: transport}
+	lifecycle.Start(t.Context())
+	<-transport.started
+	closed := make(chan error, 1)
+	go func() { closed <- lifecycle.Close() }()
+	select {
+	case <-transport.canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closing the coordinator did not cancel its outstanding heartbeat")
+	}
+	restarted, err := NewDatabaseRestoreLifecycle(lifecycle.dir)
+	assert.ErrorContains(t, err, "already used by another process")
+	if restarted != nil {
+		_ = restarted.Close()
+	}
+	close(transport.release)
+	require.NoError(t, <-closed)
+	restarted, err = NewDatabaseRestoreLifecycle(lifecycle.dir)
+	require.NoError(t, err)
+	require.NoError(t, restarted.BeforeDatabaseStartup(t.Context()))
+	require.NoError(t, restarted.Close())
 }

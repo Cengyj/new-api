@@ -70,7 +70,26 @@ func (m *Manager) promoteLocal(ctx context.Context, path string, manifest Manife
 		if err := checkOperation(ctx, *state, config, false); err != nil {
 			return err
 		}
+		// A reused remote ID must never replace the only locally retained bytes.
+		// A namespace change may keep the same archive, but not change its content.
+		if state.Local != nil && state.Local.ID == manifest.ID &&
+			(state.Local.Size != manifest.Size || state.Local.SHA256 != manifest.SHA256) {
+			return errRemoteChanged
+		}
 		if path != latest {
+			if info, err := os.Lstat(latest); err == nil {
+				if !info.Mode().IsRegular() {
+					return errors.New("The retained local backup is missing or invalid")
+				}
+				// A failed control commit can leave an archive at its final path.
+				// Keep unknown bytes; replacing a known damaged copy is safe only
+				// when the committed record already identifies this same archive.
+				if (state.Local == nil || state.Local.ID != manifest.ID || state.Local.Path != latest) && verifyLocal(ctx, latest, manifest) != nil {
+					return errRemoteChanged
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 			if err := os.Rename(path, latest); err != nil {
 				return err
 			}

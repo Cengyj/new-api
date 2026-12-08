@@ -142,11 +142,19 @@ export async function startRestorePreflight(
 
 export async function getRestorePreflight(
   id: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  afterSubmission = false
 ): Promise<PreflightResult> {
   const response = await api.get(
     `${BASE}/restore/preflight/${encodeURIComponent(id)}`,
-    { signal, disableDuplicate: true }
+    {
+      signal,
+      disableDuplicate: true,
+      // Restoring invalidates the old session. Let the read-only status view
+      // explain that boundary instead of redirecting a pending confirmation.
+      skipAuthRefresh: afterSubmission,
+      skipErrorHandler: afterSubmission,
+    }
   )
   return requireServerSuccess(response.data).data
 }
@@ -164,6 +172,10 @@ export function executeRestore(
         headers: { 'X-Security-Proof': proofToken },
         singleUseAuthorization: true,
         skipErrorHandler: true,
+        // A lost response must lead to read-only reconciliation instead of
+        // trapping the confirmation indefinitely. This only bounds the wait;
+        // an accepted restore continues under the executor's recovery rules.
+        timeout: 30_000,
         signal,
       }
     )

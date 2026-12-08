@@ -1050,10 +1050,25 @@ func syncTaskPluginsOnce() error {
 	return SyncTaskPluginsOnceContext(context.Background())
 }
 
+// ReloadTaskPluginsAfterRestore requires the restored database's complete
+// plugin generation before the coordinator can release maintenance.
+func ReloadTaskPluginsAfterRestore(ctx context.Context) error {
+	complete, err := syncTaskPlugins(ctx)
+	if err != nil || !complete {
+		return common.NewMessage("Failed to load plugins")
+	}
+	return nil
+}
+
 // SyncTaskPluginsOnceContext loads the enabled plugin rows into the registry
 // and records the ones this node runs differently from the database as the
 // plugins sync topic's errors. A database error keeps the current plugins.
 func SyncTaskPluginsOnceContext(ctx context.Context) error {
+	_, err := syncTaskPlugins(ctx)
+	return err
+}
+
+func syncTaskPlugins(ctx context.Context) (bool, error) {
 	started := time.Now()
 	taskPluginSyncState.Lock()
 	defer taskPluginSyncState.Unlock()
@@ -1073,7 +1088,7 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 			jsplugin.DefaultRegistry.Generation().Number,
 			time.Since(started).Milliseconds(),
 		)
-		return syncErr
+		return false, syncErr
 	}
 	databasePlugins := databaseSnapshot.Plugins
 	sort.Slice(databasePlugins, func(i, j int) bool { return databasePlugins[i].Key < databasePlugins[j].Key })
@@ -1095,6 +1110,9 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 		if current := currentOverrides[plugin.Key]; current != nil && taskPluginSyncState.hashes[plugin.Key] == plugin.SourceHash {
 			nextOverrides = append(nextOverrides, current)
 			nextHashes[plugin.Key] = plugin.SourceHash
+			// A rollback can select the retained, already compiled source. Its
+			// rejected successor's compile error no longer describes this row.
+			delete(taskPluginSyncState.errors, plugin.Key)
 			logger.LogDebug(
 				ctx,
 				"task_plugin subsystem=sync event=plugin plugin=%q version=%q action=reuse",
@@ -1162,7 +1180,7 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 			databaseSnapshot.Revision,
 			time.Since(started).Milliseconds(),
 		)
-		return syncErr
+		return false, syncErr
 	}
 	taskPluginSyncState.hashes = nextHashes
 	for key := range taskPluginSyncState.errors {
@@ -1212,7 +1230,7 @@ func SyncTaskPluginsOnceContext(ctx context.Context) error {
 		pluginErrorCount,
 		time.Since(started).Milliseconds(),
 	)
-	return nil
+	return pluginErrorCount == 0, nil
 }
 
 func SyncTaskPluginsOnce() {

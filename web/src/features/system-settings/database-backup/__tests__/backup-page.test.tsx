@@ -2113,7 +2113,7 @@ it('holds new uploads for outstanding reservations without counting them as succ
   const backup = await screen.findByRole('button', { name: 'Back up now' })
   expect(backup).toBeDisabled()
   expect(backup).toHaveAccessibleDescription(
-    'Upload quota is reserved for unverified backups at another destination (3 pending)'
+    'Upload quota is reserved for unverified backups (3 pending)'
   )
   expect(
     screen.getByText('Uploaded today / limit').parentElement

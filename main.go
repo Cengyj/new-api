@@ -205,7 +205,7 @@ func main() {
 	// request runs without the uploaded plugins.
 	controller.SyncTaskPluginsOnce()
 	if databaseBackupLifecycle != nil {
-		databaseBackupLifecycle.ReloadPlugins = controller.SyncTaskPluginsOnceContext
+		databaseBackupLifecycle.ReloadPlugins = controller.ReloadTaskPluginsAfterRestore
 	}
 
 	// Every node reloads a topic within seconds of a write to it on any node.
@@ -449,7 +449,7 @@ func InitResources() error {
 		return err
 	}
 	backupStateExists := os.Getenv("BACKUP_CONTROL_URL") != ""
-	for _, name := range []string{"coordination/node.json", "coordination/members.json", "control/state.sqlite"} {
+	for _, name := range []string{"coordination/node.json", "coordination/members.json", "coordination/node-token", "control/state.sqlite", "control/credential.key", "latest", "work"} {
 		if _, statErr := os.Lstat(filepath.Join(backupDirectory, name)); !errors.Is(statErr, os.ErrNotExist) {
 			backupStateExists = true
 		}
@@ -484,20 +484,25 @@ func InitResources() error {
 	}
 	if databaseBackupLifecycle != nil && databaseBackupLifecycle.IsExecutor() {
 		databaseBackupManager, err = databasebackup.NewManager(backupDirectory, databasebackup.NewEngine(), databaseBackupLifecycle)
+		if err == nil {
+			controller.SetDatabaseBackupManager(databaseBackupManager)
+			err = databaseBackupManager.Recover(backupRuntimeContext)
+		}
 		if err != nil {
-			if backupStateExists {
-				recoveryRequired, inspectErr := databasebackup.InspectRecoveryRequired(backupDirectory)
-				if inspectErr != nil || recoveryRequired || common.BusinessWork.Status().Phase != common.MaintenanceOpen {
-					return err
+			// Ordinary backup housekeeping can fail on a healthy main DB. Only
+			// continue if both persistent recovery and the live write gate agree.
+			if backupStateExists || databaseBackupManager != nil {
+				required, inspectErr := databasebackup.InspectRecoveryRequired(backupDirectory)
+				if inspectErr != nil || required || common.BusinessWork.Status().Phase != common.MaintenanceOpen {
+					return errors.Join(err, inspectErr)
 				}
 			}
-			common.SysError(common.LogText("database backups are unavailable: %s", err))
-		}
-		if databaseBackupManager != nil {
-			controller.SetDatabaseBackupManager(databaseBackupManager)
-			if err = databaseBackupManager.Recover(backupRuntimeContext); err != nil {
-				return err
+			if databaseBackupManager != nil {
+				controller.SetDatabaseBackupManager(nil)
+				_ = databaseBackupManager.Close()
+				databaseBackupManager = nil
 			}
+			common.SysError(common.LogText("database backups are unavailable: %s", err))
 		}
 	}
 	if common.BusinessWork.Status().Phase != common.MaintenanceOpen {

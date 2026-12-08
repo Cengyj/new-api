@@ -17,13 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import {
   SecureVerificationDialog,
   useSecureVerification,
@@ -52,6 +54,7 @@ function resolveRestorePreflight(
 export function RestoreBackupDialog(props: {
   initial: PreflightResult
   onClose: () => void
+  onRefresh?: () => Promise<void>
 }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
@@ -60,17 +63,28 @@ export function RestoreBackupDialog(props: {
   const userID = useAuthStore((state) => state.auth.user?.id)
   const sessionID = useAuthStore((state) => state.auth.session?.sid)
   const activeRequest = useRef<AbortController | null>(null)
+  const executeAttempt = useRef<string | null>(null)
+  const [unconfirmedPreflightID, setUnconfirmedPreflightID] = useState<
+    string | null
+  >(null)
   const [expiredPreflightID, setExpiredPreflightID] = useState<string | null>(
     null
   )
   const initialPreflight = resolveRestorePreflight(props.initial)
   const id =
     initialPreflight?.preflight_id ??
-    ('task' in props.initial ? props.initial.task.task_id : '')
+    ('task' in props.initial
+      ? (props.initial.task.preflight_id ?? props.initial.task.task_id)
+      : '')
+  const unconfirmed = unconfirmedPreflightID === id
   const query = useQuery({
-    queryKey: ['database-backup', 'preflight', id],
-    queryFn: ({ signal }) => getRestorePreflight(id, signal),
-    initialData: props.initial,
+    queryKey: ['database-backup', 'preflight', id, unconfirmed],
+    queryFn: ({ signal }) => getRestorePreflight(id, signal, unconfirmed),
+    initialData: unconfirmed ? undefined : props.initial,
+    // A completed log row is not the preflight itself. Always reconcile it
+    // when opened, including under the application's shared freshness window.
+    staleTime: 0,
+    gcTime: 0,
     retry: false,
     refetchInterval: (state) => {
       // The executor rejects an unusable or expired preflight with HTTP 400.
@@ -80,6 +94,9 @@ export function RestoreBackupDialog(props: {
       ) {
         return false
       }
+      // A submitted restore may temporarily close the management API. Reads
+      // can resume when the database reopens; the write is never replayed.
+      if (unconfirmed && state.state.error) return 2000
       const result = state.state.data
       if (resolveRestorePreflight(result)) return false
       return result && 'task' in result && isBackupTaskActive(result.task)
@@ -89,13 +106,19 @@ export function RestoreBackupDialog(props: {
     meta: { errorToast: false },
   })
   const result = query.isError ? undefined : query.data
-  const preflight = resolveRestorePreflight(result)
+  const task = result && 'task' in result ? result.task : undefined
+  const acceptedTask =
+    query.data &&
+    'task' in query.data &&
+    query.data.task.type === 'database_restore'
+  const readOnly = unconfirmed || acceptedTask
+  const preflight = readOnly ? undefined : resolveRestorePreflight(result)
   const preflightExpired =
     preflight &&
     (expiredPreflightID === preflight.preflight_id ||
       preflight.expires_at <= Date.now() / 1000)
-  const task = result && 'task' in result ? result.task : undefined
   const restore = useMutation({
+    retry: false,
     mutationFn: async (ready: RestorePreflight) => {
       if (ready.expires_at <= Date.now() / 1000) {
         throw new Error(t('Restore preflight expired. Run the checks again.'))
@@ -116,6 +139,7 @@ export function RestoreBackupDialog(props: {
       if (ready.expires_at <= Date.now() / 1000) {
         throw new Error(t('Restore preflight expired. Run the checks again.'))
       }
+      executeAttempt.current = ready.preflight_id
       return executeRestore(
         ready.preflight_id,
         proof.proof_token,
@@ -130,6 +154,14 @@ export function RestoreBackupDialog(props: {
       })
     },
     onError: (error) => {
+      if (executeAttempt.current === id) {
+        // Acceptance and the progress-cookie response can be separated by a
+        // lost connection. Retire this confirmation and reconcile its exact
+        // preflight through the existing session-only read endpoint.
+        setUnconfirmedPreflightID(id)
+        void props.onRefresh?.()
+        return
+      }
       if (
         error instanceof AuthOperationError &&
         error.code === 'AUTH_CANCELLED'
@@ -167,12 +199,32 @@ export function RestoreBackupDialog(props: {
         onOpenChange={(open) => {
           if (!open && !restore.isPending) props.onClose()
         }}
-        title={t('Restore main database')}
-        desc={t(
-          'Restoring overwrites main-database changes made after this snapshot.'
-        )}
-        destructive
+        title={
+          readOnly ? t('Database restore progress') : t('Restore main database')
+        }
+        desc={
+          readOnly
+            ? t(
+                'This view checks the submitted restore without sending it again.'
+              )
+            : t(
+                'Restoring overwrites main-database changes made after this snapshot.'
+              )
+        }
+        destructive={!readOnly}
+        cancelBtnText={readOnly ? t('Close') : undefined}
         confirmText={t('Verify identity and restore')}
+        confirmAction={
+          readOnly ? (
+            <Button
+              variant='outline'
+              disabled={query.isFetching}
+              onClick={() => void query.refetch()}
+            >
+              {t('Refresh status')}
+            </Button>
+          ) : undefined
+        }
         disabled={!preflight || preflightExpired}
         isLoading={restore.isPending}
         handleConfirm={() => {
@@ -210,13 +262,15 @@ export function RestoreBackupDialog(props: {
               </div>
             </dl>
           )}
-          <p className='text-muted-foreground text-sm'>
-            {t(
-              'The main database and colocated logs will be replaced. A separate log database is excluded. Writes pause only during the confirmed restore.'
-            )}
-          </p>
+          {!readOnly && (
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'The main database and colocated logs will be replaced. A separate log database is excluded. Writes pause only during the confirmed restore.'
+              )}
+            </p>
+          )}
           {task && <BackupTaskProgress tasks={[task]} />}
-          {!preflight && isBackupTaskActive(task) && (
+          {!readOnly && !preflight && isBackupTaskActive(task) && (
             <LoadingState
               className='min-h-20'
               message={t(
@@ -227,10 +281,30 @@ export function RestoreBackupDialog(props: {
           {query.isError && (
             <ErrorState
               className='min-h-32'
-              title={t('Restore preflight could not be loaded')}
+              title={
+                readOnly
+                  ? t(
+                      'Restore status is temporarily unavailable or this access has expired.'
+                    )
+                  : t('Restore preflight could not be loaded')
+              }
               description={getServerErrorMessage(query.error)}
-              onRetry={() => void query.refetch()}
+              onRetry={readOnly ? undefined : () => void query.refetch()}
             />
+          )}
+          {readOnly && !task && (
+            <Alert>
+              <AlertDescription>
+                {t(
+                  'The restore request has no confirmed result yet. Refresh status or check the backup logs before starting another restore.'
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+          {readOnly && backupAccessDenied(query.error) && (
+            <Button variant='ghost' render={<Link to='/sign-in' />}>
+              {t('Sign In')}
+            </Button>
           )}
           {preflightExpired && (
             <p role='alert' className='text-destructive text-sm'>

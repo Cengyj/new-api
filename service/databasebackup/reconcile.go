@@ -84,6 +84,15 @@ func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, 
 	if !exists || !intent.matches(config) {
 		return nil
 	}
+	// An intent may predate the marker on this physical prefix. An empty
+	// prefix also occurs when the first PUT failed before namespace creation.
+	if inv.Namespace != intent.Manifest.DeploymentID &&
+		(inv.Namespace != "" || intent.Manifest.DeploymentID != state.DeploymentID || present || inv.UsedBytes != 0 || inv.MetadataBytes != 0 || len(inv.Multipart) != 0) {
+		return errRemoteChanged
+	}
+	if file, listed := inv.manifests[id]; listed && !file.manifest.sameArchive(intent.Manifest) {
+		return errRemoteChanged
+	}
 	if !present {
 		if !config.Enabled {
 			if intent.ReceiptOnly && !slices.ContainsFunc(inv.Multipart, func(part multipartObject) bool {
@@ -149,7 +158,8 @@ func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, 
 				return errors.New("Backup settings changed or R2 backups were disabled")
 			}
 			current.Attempts++
-			current.RetryAt = time.Now().Unix() + int64(current.Attempts)*60
+			current.ReservedAt = time.Now().Unix()
+			current.RetryAt = current.ReservedAt + int64(current.Attempts)*60
 			state.Uploads[id] = current
 			state.CapacityKnown = false
 			return nil
@@ -265,7 +275,8 @@ func (m *Manager) deletePendingManifests(ctx context.Context, r remote, inv inve
 	}
 	deleted := false
 	for _, manifest := range inv.OrphanManifests {
-		_, pending := state.PendingManifestDeletes[manifest.ID]
+		original, pending := state.PendingManifestDeletes[manifest.ID]
+		pending = pending && manifest.sameArchive(original)
 		if !pending && !(retention && config.RetentionDays != nil && manifest.SnapshotAt+int64(*config.RetentionDays)*86400 <= time.Now().Unix()) {
 			continue
 		}
@@ -280,7 +291,7 @@ func (m *Manager) deletePendingManifests(ctx context.Context, r remote, inv inve
 		}
 		deleted = true
 		if err = m.store.update(func(state *controlState) error {
-			if state.Config.Revision == config.Revision {
+			if state.Config.Revision == config.Revision && state.PendingManifestDeletes[manifest.ID].sameArchive(manifest) {
 				delete(state.PendingManifestDeletes, manifest.ID)
 			}
 			return nil

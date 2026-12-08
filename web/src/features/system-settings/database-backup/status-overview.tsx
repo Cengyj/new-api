@@ -93,7 +93,7 @@ export function BackupStatusOverview(props: {
     reserved >= status.config.daily_limit - status.daily_used
   ) {
     backupReason = t(
-      'Upload quota is reserved for unverified backups at another destination ({{pending}} pending)',
+      'Upload quota is reserved for unverified backups ({{pending}} pending)',
       {
         pending: formatNumber(reserved, locale),
       }

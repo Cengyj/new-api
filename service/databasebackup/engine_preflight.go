@@ -136,7 +136,8 @@ func preflightPostgresRestore(ctx context.Context, path, restore string, info Da
 		return err
 	}
 	if _, err = db.ExecContext(ctx, query); err != nil {
-		_ = os.Remove(marker)
+		// CREATE may have committed before its acknowledgement was lost. Keep
+		// the marker until cleanup confirms the scratch database is absent.
 		return engineDatabaseError("The isolated PostgreSQL verification database could not be created", err)
 	}
 	defer func() {
@@ -190,7 +191,8 @@ func preflightMySQLRestore(ctx context.Context, path string, info DatabaseInfo) 
 	}
 	query := "CREATE DATABASE " + quoteDatabaseIdentifier(name, '`') + " CHARACTER SET " + quoteDatabaseIdentifier(charset, '`') + " COLLATE " + quoteDatabaseIdentifier(collation, '`')
 	if _, err = db.ExecContext(ctx, query); err != nil {
-		_ = os.Remove(marker)
+		// A failed response cannot prove that CREATE did not commit. The next
+		// cleanup uses this durable identity to remove only our scratch DB.
 		return errors.New("MySQL restore preflight requires permission to create an isolated verification database")
 	}
 	defer func() {

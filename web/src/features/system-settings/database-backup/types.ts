@@ -92,6 +92,7 @@ export type BackupTask = {
   phase: string
   progress: number
   backup_id: string
+  preflight_id?: string
   created_at: number
   updated_at: number
   error: string

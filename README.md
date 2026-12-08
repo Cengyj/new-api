@@ -271,6 +271,8 @@ Backups keep the gateway online. Actual restore pauses gateway work across regis
 
 The node-token file is a local HMAC signing key and is never sent over the network. Heartbeats use 45-second request signatures with durable replay rejection. Keep node clocks synchronized; a timestamp can be at most five seconds ahead of the executor. See [database backup validation](DATABASE_BACKUP_VALIDATION.md) for the tested versions, commands, results and remaining acceptance work.
 
+Keep each coordination volume with its original node identity and executor/participant role; never run cloned copies concurrently. Missing or damaged identity/membership files require recovery of the original material, not a new registration. If only the executor's signing key is missing, a confirmed healthy main database may still start, but new restores and remote acknowledgements remain disabled until the original key is restored. The fixed executor must be the only writer to its managed R2 prefix: conditional object operations do not form a transaction across the archive and its manifest.
+
 <a id="development"></a>
 
 ## Development and extensions

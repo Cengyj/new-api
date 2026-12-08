@@ -147,6 +147,50 @@ type Store struct {
 	Dir     string
 }
 
+// A missing database is only a first startup when no credentials, SQLite
+// sidecars, or recovery material from a previous installation remain.
+func controlDatabaseExists(dir string) (bool, error) {
+	path := filepath.Join(dir, "control", "state.sqlite")
+	info, err := os.Lstat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return false, errors.New("The persistent backup control database is not a regular file")
+		}
+		return true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	for _, name := range []string{"credential.key", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal"} {
+		if _, err := os.Lstat(filepath.Join(dir, "control", name)); !errors.Is(err, os.ErrNotExist) {
+			return false, errors.New("The persistent backup control database is missing")
+		}
+	}
+	for _, name := range []string{"latest", "work"} {
+		entries, err := os.ReadDir(filepath.Join(dir, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		if len(entries) != 0 {
+			return false, errors.New("The persistent backup control database is missing")
+		}
+	}
+	return false, nil
+}
+
+func (doc controlDocument) state() (controlState, error) {
+	// Every version stores an explicit null when recovery is inactive. An
+	// absent field in a truncated/replaced document cannot authorize writes.
+	state := controlState{Recovery: &recoveryRecord{}}
+	if err := common.UnmarshalJsonStr(doc.Value, &state); err != nil {
+		return controlState{}, err
+	}
+	if uuid.Validate(state.DeploymentID) != nil || state.Recovery != nil && state.Recovery.Phase == "" {
+		return controlState{}, errors.New("The persistent backup control document is incomplete")
+	}
+	return state, nil
+}
+
 // InspectRecoveryRequired is a read-only startup check. An unreadable existing
 // control store is never treated as an empty, safely disabled installation.
 func InspectRecoveryRequired(dir string) (bool, error) {
@@ -154,10 +198,9 @@ func InspectRecoveryRequired(dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if _, err = os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return true, err
+	exists, err := controlDatabaseExists(dir)
+	if err != nil || !exists {
+		return err != nil, err
 	}
 	uri := url.URL{Scheme: "file", Path: path}
 	db, err := gorm.Open(sqlite.Open(uri.String()+"?mode=ro"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
@@ -173,8 +216,8 @@ func InspectRecoveryRequired(dir string) (bool, error) {
 	if err = db.First(&document, 1).Error; err != nil {
 		return true, err
 	}
-	var state controlState
-	if err = common.UnmarshalJsonStr(document.Value, &state); err != nil {
+	state, err := document.state()
+	if err != nil {
 		return true, err
 	}
 	return state.Recovery != nil && state.Recovery.Phase != "completed" && state.Recovery.Phase != "failed", nil
@@ -214,9 +257,13 @@ func OpenStore(dir string) (*Store, error) {
 	}()
 	keyPath := filepath.Join(abs, "control", "credential.key")
 	dbPath := filepath.Join(abs, "control", "state.sqlite")
+	existing, err := controlDatabaseExists(abs)
+	if err != nil {
+		return nil, err
+	}
 	key, err := os.ReadFile(keyPath)
 	if errors.Is(err, os.ErrNotExist) {
-		if _, statErr := os.Stat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
+		if existing {
 			return nil, errors.New("The persistent backup credential key is missing")
 		}
 		key = make([]byte, 32)
@@ -240,7 +287,12 @@ func OpenStore(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.db, err = gorm.Open(sqlite.Open(dbPath+"?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	uri := url.URL{Scheme: "file", Path: dbPath}
+	mode := "rwc"
+	if existing {
+		mode = "rw"
+	}
+	s.db, err = gorm.Open(sqlite.Open(uri.String()+"?mode="+mode+"&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=busy_timeout(5000)"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		return nil, errors.New("Cannot open the persistent backup control database")
 	}
@@ -249,25 +301,25 @@ func OpenStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err = s.db.AutoMigrate(&controlDocument{}); err != nil {
-		return nil, err
-	}
 	if err = os.Chmod(dbPath, 0600); err != nil {
 		return nil, err
 	}
-	var doc controlDocument
-	err = s.db.First(&doc, 1).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if !existing {
+		if err = s.db.AutoMigrate(&controlDocument{}); err != nil {
+			return nil, err
+		}
 		id := uuid.NewString()
 		state := controlState{DeploymentID: id, Config: Config{Prefix: "new-api/backups/" + id, IntervalSeconds: 21600, Timezone: "UTC"}, SuccessfulUploads: map[string]int64{}, Uploads: map[string]uploadIntent{}, Preflights: map[string]savedPreflight{}, ConsumedProofs: map[string]string{}, Tasks: []Task{}, Backups: []Backup{}}
 		data, marshalErr := common.Marshal(state)
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
-		err = s.db.Create(&controlDocument{ID: 1, Value: string(data)}).Error
-	}
-	if err != nil {
-		return nil, err
+		if err = s.db.Create(&controlDocument{ID: 1, Value: string(data)}).Error; err != nil {
+			return nil, err
+		}
+		if err = syncDirectory(filepath.Dir(dbPath)); err != nil {
+			return nil, err
+		}
 	}
 	state, err := s.read()
 	if err != nil {
@@ -275,9 +327,22 @@ func OpenStore(dir string) (*Store, error) {
 	}
 	// A control document produced before reservations had a timestamp gets a
 	// single conservative day. Persist it once so reopening cannot renew it.
-	if slices.ContainsFunc(state.DetachedUploads, func(u uploadIntent) bool { return u.ReservedAt == 0 }) {
+	missingReservation := slices.ContainsFunc(state.DetachedUploads, func(u uploadIntent) bool { return u.ReservedAt == 0 })
+	for _, intent := range state.Uploads {
+		if intent.ReservedAt == 0 {
+			missingReservation = true
+			break
+		}
+	}
+	if missingReservation {
 		if err := s.update(func(current *controlState) error {
 			now := time.Now().Unix()
+			for id, intent := range current.Uploads {
+				if intent.ReservedAt == 0 {
+					intent.ReservedAt = now
+					current.Uploads[id] = intent
+				}
+			}
 			for i := range current.DetachedUploads {
 				if current.DetachedUploads[i].ReservedAt == 0 {
 					current.DetachedUploads[i].ReservedAt = now
@@ -315,8 +380,8 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) decode(doc controlDocument) (controlState, error) {
-	var state controlState
-	if err := common.UnmarshalJsonStr(doc.Value, &state); err != nil {
+	state, err := doc.state()
+	if err != nil {
 		return state, err
 	}
 	if state.SecretCipher != "" {
@@ -466,11 +531,11 @@ func dailyUsed(state controlState, now time.Time) int {
 	return count
 }
 
-// An uncertain upload holds one slot for its ID on the day it was detached.
+// An uncertain upload holds one slot per ID on its attempt or detachment day.
 // Its evidence survives the day boundary; settlement still checks the quota
 // of the day when the original namespace can be verified.
 func (s *controlState) reservedUploads(exceptID string, now time.Time) int {
-	if len(s.DetachedUploads) == 0 {
+	if len(s.Uploads) == 0 && len(s.DetachedUploads) == 0 {
 		return 0
 	}
 	loc, err := time.LoadLocation(s.Config.Timezone)
@@ -479,11 +544,17 @@ func (s *controlState) reservedUploads(exceptID string, now time.Time) int {
 	}
 	local := now.In(loc)
 	pending := map[string]struct{}{}
-	for _, intent := range s.DetachedUploads {
+	reserve := func(intent uploadIntent) {
 		id := intent.Manifest.ID
 		if _, settled := s.SuccessfulUploads[id]; !settled && id != "" && id != exceptID && sameQuotaDay(intent.ReservedAt, local) {
 			pending[id] = struct{}{}
 		}
+	}
+	for _, intent := range s.Uploads {
+		reserve(intent)
+	}
+	for _, intent := range s.DetachedUploads {
+		reserve(intent)
 	}
 	return len(pending)
 }
@@ -493,10 +564,10 @@ func (s *controlState) reservedUploads(exceptID string, now time.Time) int {
 // may be checked and no PUT from a previous configuration is resumed.
 func (s *controlState) selectDestination(config Config, now time.Time) {
 	for _, intent := range s.Uploads {
-		intent.ReceiptOnly = true
-		if intent.ReservedAt == 0 {
+		if !intent.ReceiptOnly || intent.ReservedAt == 0 {
 			intent.ReservedAt = now.Unix()
 		}
+		intent.ReceiptOnly = true
 		s.DetachedUploads = append(s.DetachedUploads, intent)
 	}
 	s.Uploads = map[string]uploadIntent{}

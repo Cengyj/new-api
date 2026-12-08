@@ -121,11 +121,13 @@ export const status: BackupStatus = {
   error: '',
 }
 
-export async function renderBackupView(content: ReactNode) {
-  vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
-  const client = new QueryClient({
+export async function renderBackupView(
+  content: ReactNode,
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
+) {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
   const root = createRootRoute({ component: () => content })
   const router = createRouter({
     routeTree: root,

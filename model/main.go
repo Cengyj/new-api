@@ -248,11 +248,17 @@ func InitializeMainDatabaseSchema() error {
 }
 
 func InitLogDB() (err error) {
-	if os.Getenv("LOG_SQL_DSN") == "" {
+	logDSN := os.Getenv("LOG_SQL_DSN")
+	// Both SQLite selectors use common.SQLitePath. A second pool would
+	// retain the old inode and its WAL when restoration replaces that file.
+	if logDSN == "" || (common.UsingMainDatabase(common.DatabaseTypeSQLite) && strings.HasPrefix(logDSN, "local")) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
 		if common.IsMasterNode {
+			if logDSN != "" {
+				return migrateLOGDB()
+			}
 			return MigrateAuditLogs()
 		}
 		return
@@ -263,6 +269,14 @@ func InitLogDB() (err error) {
 		initCol()
 		if common.DebugEnabled {
 			db = db.Debug()
+		}
+		// Distinct network DSNs can reach the same physical database with
+		// different credentials. Keep the log connection's own permissions.
+		if dbType == common.MainDatabaseType() {
+			if err := InstallDatabaseMaintenanceGate(db); err != nil {
+				_ = closeDB(db)
+				return err
+			}
 		}
 		LOG_DB = db
 		// If log DB is MySQL, also ensure Chinese-capable charset

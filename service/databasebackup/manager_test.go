@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -75,12 +76,41 @@ func (e *backupTestEngine) Restore(context.Context, string, Manifest, string) er
 }
 func (e *backupTestEngine) VerifyPostRestore(context.Context) error { return nil }
 
-type backupTestLifecycle struct{ frozen, resumed, reloaded int }
+type backupTestLifecycle struct {
+	frozen, resumed, reloaded int
+	reloadFailures            int
+	useGate                   bool
+}
 
-func (*backupTestLifecycle) Ready(context.Context) error            { return nil }
-func (l *backupTestLifecycle) Freeze(context.Context, string) error { l.frozen++; return nil }
-func (l *backupTestLifecycle) Reload(context.Context, string) error { l.reloaded++; return nil }
-func (l *backupTestLifecycle) Resume(context.Context, string) error { l.resumed++; return nil }
+func (*backupTestLifecycle) Ready(context.Context) error { return nil }
+func (l *backupTestLifecycle) Freeze(ctx context.Context, _ string) error {
+	l.frozen++
+	if !l.useGate {
+		return nil
+	}
+	epoch := common.BusinessWork.Status().Epoch + 1
+	if err := common.BusinessWork.Pause(epoch); err != nil {
+		return err
+	}
+	if err := common.BusinessWork.Drain(ctx, epoch); err != nil {
+		return err
+	}
+	return common.BusinessWork.Freeze(epoch)
+}
+func (l *backupTestLifecycle) Reload(context.Context, string) error {
+	l.reloaded++
+	if l.reloaded <= l.reloadFailures {
+		return errors.New("Failed to load plugins")
+	}
+	return nil
+}
+func (l *backupTestLifecycle) Resume(context.Context, string) error {
+	l.resumed++
+	if l.useGate {
+		return common.BusinessWork.Resume(common.BusinessWork.Status().Epoch)
+	}
+	return nil
+}
 
 type backupTestRemote struct {
 	namespace                 string
@@ -106,6 +136,8 @@ type backupTestRemote struct {
 	afterBucketUsage          func(context.Context)
 	guard                     func() error
 }
+
+func (*backupTestRemote) Close() {}
 
 func (r *backupTestRemote) List(context.Context) (inventory, error) {
 	if r.guard != nil {
@@ -315,6 +347,12 @@ func newBackupManagerFixture(t *testing.T) (*Manager, *backupTestEngine, *backup
 		return nil
 	}))
 	return manager, engine, storage
+}
+
+func backupProjectionFixture(t *testing.T) {
+	t.Helper()
+	db, _ := engineFixture(t, "sqlite")
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
 }
 
 func fixtureConfig(m *Manager) (Config, error) {
@@ -859,7 +897,14 @@ func TestR2FailureDiagnosticsExposeOnlySafeOperationStatusAndCode(t *testing.T) 
 		{"unparseable error body", http.StatusBadGateway, "private-upstream-secret https://private.example/secret-path", "UnknownError"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			namespace := uuid.NewString()
 			server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if strings.HasSuffix(request.URL.Path, "/namespace.json") {
+					marker, err := common.Marshal(map[string]any{"format": "new-api-database-backup", "version": ArchiveVersion, "deployment_id": namespace})
+					require.NoError(t, err)
+					_, _ = writer.Write(marker)
+					return
+				}
 				assert.Equal(t, http.MethodPut, request.Method)
 				_, _ = io.Copy(io.Discard, request.Body)
 				writer.Header().Set("Content-Type", "application/xml")
@@ -882,7 +927,7 @@ func TestR2FailureDiagnosticsExposeOnlySafeOperationStatusAndCode(t *testing.T) 
 				_, err = r.client.UploadPart(context.Background(), &s3.UploadPartInput{Bucket: aws.String("private-bucket"), Key: aws.String("private-prefix/archive"), UploadId: aws.String("private-upload-id"), PartNumber: aws.Int32(1), Body: bytes.NewReader([]byte("fixture"))})
 				err = r2Error(err)
 			} else {
-				err = r.PutManifest(context.Background(), Manifest{ID: uuid.NewString()})
+				err = r.PutManifest(context.Background(), Manifest{ID: uuid.NewString(), DeploymentID: namespace})
 			}
 			require.Error(t, err)
 			var diagnostic *common.Message
@@ -2073,6 +2118,7 @@ func TestClearTaskLogsOnlyRemovesConfirmedHistory(t *testing.T) {
 }
 
 func TestClearTaskLogsPreservesRestorePreflightAndProgress(t *testing.T) {
+	backupProjectionFixture(t)
 	m, _, _ := newBackupManagerFixture(t)
 	now := time.Now().Unix()
 	valid := Task{ID: uuid.NewString(), Type: TaskPreflight, Status: "succeeded", Phase: "awaiting_confirmation"}
@@ -2126,13 +2172,14 @@ func TestClearTaskLogsPreservesRestorePreflightAndProgress(t *testing.T) {
 func TestBackupLogLimitProtectsRestoreReceiptsAndBoundsEachSelection(t *testing.T) {
 	m, _, _ := newBackupManagerFixture(t)
 	protected := Task{ID: uuid.NewString(), Type: TaskPreflight, Status: "succeeded"}
+	awaitingProjection := Task{ID: uuid.NewString(), Type: TaskInventory, Status: "succeeded", ProjectionPending: true}
 	history := make([]Task, taskLogLimit+2)
 	for i := range history {
 		history[i] = Task{ID: uuid.NewString(), Type: TaskInventory, Status: "succeeded"}
 	}
 	require.NoError(t, m.store.update(func(s *controlState) error {
 		s.Preflights[protected.ID] = savedPreflight{Preflight: Preflight{ID: protected.ID, ExpiresAt: time.Now().Add(time.Hour).Unix()}, Revision: s.Config.Revision}
-		s.Tasks = append([]Task{protected}, history...)
+		s.Tasks = append([]Task{protected, awaitingProjection}, history...)
 		appendTask(s, TaskInventory, "")
 		return nil
 	}))
@@ -2151,6 +2198,8 @@ func TestBackupLogLimitProtectsRestoreReceiptsAndBoundsEachSelection(t *testing.
 	assert.Equal(t, []string{history[1].ID}, status.ClearableTaskIDs)
 	_, err = m.Task(protected.ID)
 	assert.NoError(t, err)
+	_, err = m.Task(awaitingProjection.ID)
+	assert.NoError(t, err)
 }
 
 func TestClearTaskLogsKeepsConcurrentTerminalSystemTaskProjection(t *testing.T) {
@@ -2163,7 +2212,7 @@ func TestClearTaskLogsKeepsConcurrentTerminalSystemTaskProjection(t *testing.T) 
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, db.Where("task_id = ?", task.ID).Delete(&model.SystemTask{}).Error) })
 
-			// Hold projection until the control receipt has committed and been cleared.
+			// Cleanup must wait until the terminal receipt reaches the main DB.
 			m.projectionMu.Lock()
 			unlock := sync.OnceFunc(m.projectionMu.Unlock)
 			defer unlock()
@@ -2181,12 +2230,339 @@ func TestClearTaskLogsKeepsConcurrentTerminalSystemTaskProjection(t *testing.T) 
 			unlock()
 			require.NoError(t, <-finished)
 			require.NoError(t, err)
+			assert.Zero(t, count)
+			count, err = m.ClearTaskLogs([]string{task.ID})
+			require.NoError(t, err)
 			assert.Equal(t, 1, count)
 			m.projectTasks(task) // A delayed queue notification cannot undo the result.
 			projected, err := model.GetSystemTaskByTaskID(task.ID)
 			require.NoError(t, err)
 			require.NotNil(t, projected)
 			assert.Equal(t, model.SystemTaskStatusSucceeded, projected.Status)
+		})
+	}
+}
+
+func TestFailedTerminalProjectionSurvivesRestartBeforeLogsCanBeCleared(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db, _ := engineFixture(t, dialect)
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			m, engine, remote := newBackupManagerFixture(t)
+			var completed, restored, cancelled Task
+			require.NoError(t, m.store.update(func(state *controlState) error {
+				state.Config.Enabled = false
+				completed = appendTask(state, TaskInventory, "")
+				state.Tasks[len(state.Tasks)-1].Status = "running"
+				restored = appendTask(state, TaskRestore, "")
+				state.Tasks[len(state.Tasks)-1].Status = "running"
+				state.Recovery = &recoveryRecord{TaskID: restored.ID, Phase: "committed"}
+				cancelled = appendTask(state, TaskInventory, "")
+				return nil
+			}))
+			m.projectTasks()
+			var reject, release []string
+			switch dialect {
+			case "sqlite":
+				reject = []string{`CREATE TRIGGER backup_projection_reject BEFORE INSERT ON system_tasks BEGIN SELECT RAISE(ABORT, 'projection refused'); END`}
+				release = []string{"DROP TRIGGER IF EXISTS backup_projection_reject"}
+			case "mysql":
+				reject = []string{`CREATE TRIGGER backup_projection_reject BEFORE INSERT ON system_tasks FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'projection refused'`}
+				release = []string{"DROP TRIGGER IF EXISTS backup_projection_reject"}
+			case "postgres":
+				reject = []string{`CREATE FUNCTION backup_projection_reject() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'projection refused'; END $$`, `CREATE TRIGGER backup_projection_reject BEFORE INSERT ON system_tasks FOR EACH ROW EXECUTE FUNCTION backup_projection_reject()`}
+				release = []string{"DROP TRIGGER IF EXISTS backup_projection_reject ON system_tasks", "DROP FUNCTION IF EXISTS backup_projection_reject()"}
+			}
+			t.Cleanup(func() {
+				for _, command := range release {
+					assert.NoError(t, db.Exec(command).Error)
+				}
+			})
+			for _, command := range reject {
+				require.NoError(t, db.Exec(command).Error)
+			}
+			require.NoError(t, m.finishTask(completed, nil))
+			require.NoError(t, m.finishRestore(restored.ID, nil))
+			config, err := fixtureConfig(m)
+			require.NoError(t, err)
+			_, err = m.SaveConfig(ConfigInput{Config: config})
+			require.NoError(t, err)
+			restarted, err := m.Enqueue(t.Context(), TaskInventory, "")
+			require.NoError(t, err)
+			require.NoError(t, m.Recover(t.Context()))
+			ids := []string{completed.ID, restored.ID, cancelled.ID, restarted.ID}
+			t.Cleanup(func() { assert.NoError(t, db.Where("task_id IN ?", ids).Delete(&model.SystemTask{}).Error) })
+			for _, id := range ids {
+				task, err := m.Task(id)
+				require.NoError(t, err)
+				assert.True(t, task.terminal())
+			}
+			count, err := m.ClearTaskLogs(ids)
+			require.NoError(t, err)
+			require.Zero(t, count, "failed main-database projection must protect the authoritative terminal receipt")
+			deadline := m.runNext(t.Context())
+			assert.False(t, deadline.IsZero())
+			assert.Equal(t, deadline, m.runNext(t.Context()), "projection retries must not continuously poll an unavailable database")
+			dir := m.store.Dir
+			require.NoError(t, m.Close())
+			m, err = NewManager(dir, engine, &backupTestLifecycle{})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, m.Close()) })
+			for _, command := range release {
+				require.NoError(t, db.Exec(command).Error)
+			}
+			m.runNext(t.Context()) // Only the main-database projection is retried.
+			for i, id := range ids {
+				projected, err := model.GetSystemTaskByTaskID(id)
+				require.NoError(t, err)
+				require.NotNil(t, projected)
+				want := model.SystemTaskStatusSucceeded
+				if i >= 2 {
+					want = model.SystemTaskStatusFailed
+				}
+				assert.Equal(t, want, projected.Status)
+			}
+			count, err = m.ClearTaskLogs(ids)
+			require.NoError(t, err)
+			assert.Equal(t, len(ids), count)
+			assert.True(t, m.runNext(t.Context()).IsZero())
+			assert.Zero(t, engine.exports)
+			assert.Zero(t, engine.restores)
+			assert.Zero(t, remote.calls)
+		})
+	}
+}
+
+func TestProjectionAcknowledgmentPreservesChangedOrUncommittedReceipts(t *testing.T) {
+	for _, failure := range []string{"newer receipt in the same second", "control acknowledgment rejected"} {
+		t.Run(failure, func(t *testing.T) {
+			backupProjectionFixture(t)
+			m, _, _ := newBackupManagerFixture(t)
+			task, err := m.Enqueue(t.Context(), TaskInventory, "")
+			require.NoError(t, err)
+			db := model.DB
+			var stale Task
+			require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:change_projection_receipt", func(tx *gorm.DB) {
+				projection, ok := tx.Statement.Dest.(*model.SystemTask)
+				if !ok || projection.TaskID != task.ID {
+					return
+				}
+				if failure == "control acknowledgment rejected" {
+					require.NoError(t, m.store.db.Exec(`CREATE TRIGGER refuse_projection_ack BEFORE UPDATE ON control_documents
+						BEGIN SELECT RAISE(ABORT, 'projection acknowledgment refused'); END`).Error)
+					return
+				}
+				require.NoError(t, m.store.update(func(state *controlState) error {
+					for i := range state.Tasks {
+						if state.Tasks[i].ID == task.ID {
+							stale = state.Tasks[i]
+							// Deliberately keep UpdatedAt unchanged: seconds do not
+							// distinguish the two authoritative task outcomes.
+							state.Tasks[i].Status = "failed"
+							state.Tasks[i].Error = "A newer terminal receipt"
+						}
+					}
+					return nil
+				}))
+			}))
+			t.Cleanup(func() { assert.NoError(t, db.Callback().Create().Remove("test:change_projection_receipt")) })
+			require.NoError(t, m.finishTask(task, nil))
+			require.NoError(t, db.Callback().Create().Remove("test:change_projection_receipt"))
+			if failure == "control acknowledgment rejected" {
+				require.NoError(t, m.store.db.Exec("DROP TRIGGER refuse_projection_ack").Error)
+			}
+			count, err := m.ClearTaskLogs([]string{task.ID})
+			require.NoError(t, err)
+			assert.Zero(t, count)
+			m.projectTasks()
+			projected, err := model.GetSystemTaskByTaskID(task.ID)
+			require.NoError(t, err)
+			require.NotNil(t, projected)
+			if failure == "newer receipt in the same second" {
+				assert.Equal(t, model.SystemTaskStatusFailed, projected.Status)
+				assert.Equal(t, "A newer terminal receipt", projected.Error)
+			} else {
+				assert.Equal(t, model.SystemTaskStatusSucceeded, projected.Status)
+			}
+			count, err = m.ClearTaskLogs([]string{task.ID})
+			require.NoError(t, err)
+			assert.Equal(t, 1, count)
+			if failure == "newer receipt in the same second" {
+				m.projectTasks(stale)
+				projected, err = model.GetSystemTaskByTaskID(task.ID)
+				require.NoError(t, err)
+				require.NotNil(t, projected)
+				assert.Equal(t, model.SystemTaskStatusFailed, projected.Status, "a delayed older receipt cannot replace the result after cleanup")
+			}
+			var rows int64
+			require.NoError(t, db.Model(&model.SystemTask{}).Where("task_id = ?", task.ID).Count(&rows).Error)
+			assert.EqualValues(t, 1, rows, "a repeated projection must update the same system task")
+		})
+	}
+}
+
+func TestUnrelatedProjectionCannotPostponePendingReceiptRetry(t *testing.T) {
+	backupProjectionFixture(t)
+	m, engine, remote := newBackupManagerFixture(t)
+	older := Task{ID: uuid.NewString(), Type: TaskInventory, Status: "succeeded", ProjectionPending: true}
+	notification := Task{ID: uuid.NewString(), Type: TaskInventory, Status: "running"}
+	require.NoError(t, m.store.update(func(state *controlState) error {
+		state.Config.Enabled = false
+		state.Tasks = []Task{older, notification}
+		return nil
+	}))
+	require.NoError(t, model.DB.Exec(`CREATE TRIGGER backup_projection_reject BEFORE INSERT ON system_tasks
+		BEGIN SELECT RAISE(ABORT, 'projection refused'); END`).Error)
+	expired := time.Now().Add(-time.Minute)
+	m.projectionRetryAt = expired
+	m.projectTasks(notification)
+	assert.Equal(t, expired, m.projectionRetryAt, "ordinary progress must not postpone an expired retry for another task")
+	m.runNext(t.Context())
+	retried := m.projectionRetryAt
+	assert.True(t, retried.After(expired), "an actual failed retry must schedule the next bounded attempt")
+	m.projectTasks(notification)
+	assert.Equal(t, retried, m.projectionRetryAt)
+	assert.Equal(t, retried, m.runNext(t.Context()))
+	require.NoError(t, model.DB.Exec("DROP TRIGGER backup_projection_reject").Error)
+	m.projectionRetryAt = expired
+	m.runNext(t.Context())
+	projected, err := model.GetSystemTaskByTaskID(older.ID)
+	require.NoError(t, err)
+	require.NotNil(t, projected)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, projected.Status)
+	assert.Zero(t, engine.exports)
+	assert.Zero(t, engine.restores)
+	assert.Zero(t, remote.calls)
+}
+
+func TestMainDatabaseRestoreRebuildsAllRetainedTaskProjections(t *testing.T) {
+	db, engine := engineFixture(t, "sqlite")
+	require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &engineBalance{}))
+	require.NoError(t, db.Create(&engineBalance{ID: 1, Value: 10}).Error)
+	// The old snapshot contains no task history and rejects future projections.
+	// The actual replacement therefore loses every previously acknowledged row.
+	require.NoError(t, db.Exec(`CREATE TRIGGER backup_projection_reject BEFORE INSERT ON system_tasks
+		BEGIN SELECT RAISE(ABORT, 'projection refused'); END`).Error)
+	path := filepath.Join(t.TempDir(), "before-history.archive")
+	archive, err := engine.Export(t.Context(), path)
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("DROP TRIGGER backup_projection_reject").Error)
+	require.NoError(t, db.Model(&engineBalance{}).Where("id = ?", 1).Update("value", 20).Error)
+	info, err := engine.Probe(t.Context())
+	require.NoError(t, err)
+	m, _, remote := newBackupManagerFixture(t)
+	m.engine = engine
+	m.lifecycle.(*backupTestLifecycle).useGate = true
+	manifest := Manifest{ID: uuid.NewString(), DeploymentID: remote.namespace, Engine: info.Engine,
+		DatabaseName: info.Name, DatabaseVersion: info.Version, ToolVersion: archive.ToolVersion,
+		ArchiveVersion: ArchiveVersion, ArchiveFormat: archive.Format, SnapshotAt: archive.SnapshotAt,
+		Size: archive.Size, SHA256: archive.SHA256, VerifiedAt: time.Now().Unix()}
+	remote.objects[manifest.ID] = manifest
+	remote.content[manifest.ID], err = os.ReadFile(path)
+	require.NoError(t, err)
+	history := make([]Task, 120)
+	ids := make([]string, len(history))
+	for i := range history {
+		history[i] = Task{ID: uuid.NewString(), Type: TaskInventory, Status: "succeeded", Phase: "completed", Progress: 100}
+		ids[i] = history[i].ID
+	}
+	require.NoError(t, m.store.update(func(state *controlState) error {
+		state.Config.Enabled = false
+		state.Tasks = history
+		return nil
+	}))
+	m.projectTasks(history...)
+	var count int64
+	require.NoError(t, db.Model(&model.SystemTask{}).Where("task_id IN ?", ids).Count(&count).Error)
+	require.EqualValues(t, len(ids), count)
+	preflightTask, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	preflight, err := m.Preflight(preflightTask.ID)
+	require.NoError(t, err)
+	restore, _, err := m.BeginRestore(t.Context(), preflight.ID, "projection-history-proof")
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	receipt, err := m.Task(restore.ID)
+	require.NoError(t, err)
+	require.Equal(t, "succeeded", receipt.Status, receipt.Error)
+	assert.Equal(t, common.MaintenanceOpen, common.BusinessWork.Status().Phase, "display failure cannot keep a safely committed database offline")
+	var balance engineBalance
+	require.NoError(t, model.DB.First(&balance, 1).Error)
+	assert.EqualValues(t, 10, balance.Value)
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Where("task_id IN ?", ids).Count(&count).Error)
+	assert.Zero(t, count)
+	cleared, err := m.ClearTaskLogs(ids)
+	require.NoError(t, err)
+	assert.Zero(t, cleared, "all retained receipts, including those older than 100 tasks, remain protected after overwrite")
+	state, err := m.store.read()
+	require.NoError(t, err)
+	for _, task := range state.Tasks {
+		assert.True(t, task.ProjectionPending, task.ID)
+	}
+	require.NoError(t, model.DB.Exec("DROP TRIGGER backup_projection_reject").Error)
+	m.projectionRetryAt = time.Time{}
+	m.runNext(t.Context())
+	require.NoError(t, model.DB.Model(&model.SystemTask{}).Where("task_id IN ?", ids).Count(&count).Error)
+	assert.EqualValues(t, len(ids), count)
+	cleared, err = m.ClearTaskLogs(ids)
+	require.NoError(t, err)
+	assert.Equal(t, len(ids), cleared)
+}
+
+func TestLegacyCommittedRestoreRebuildsAllRetainedTaskProjections(t *testing.T) {
+	for _, phase := range []string{"committed", "rollback_committed"} {
+		t.Run(phase, func(t *testing.T) {
+			backupProjectionFixture(t)
+			m, engine, remote := newBackupManagerFixture(t)
+			m.lifecycle.(*backupTestLifecycle).useGate = true
+			ids := make([]string, 120)
+			require.NoError(t, m.store.update(func(state *controlState) error {
+				state.Config.Enabled = false
+				for i := range ids {
+					ids[i] = uuid.NewString()
+					state.Tasks = append(state.Tasks, Task{ID: ids[i], Type: TaskInventory, Status: "succeeded"})
+				}
+				restored := appendTask(state, TaskRestore, "")
+				state.Recovery = &recoveryRecord{TaskID: restored.ID, Phase: phase}
+				return nil
+			}))
+			require.NoError(t, model.DB.Exec(`CREATE TRIGGER backup_projection_reject BEFORE INSERT ON system_tasks
+				BEGIN SELECT RAISE(ABORT, 'projection refused'); END`).Error)
+			require.NoError(t, m.store.db.Exec(`CREATE TRIGGER refuse_restore_completion BEFORE UPDATE ON control_documents
+				WHEN json_extract(NEW.value, '$.recovery.phase') IN ('completed', 'failed')
+				BEGIN SELECT RAISE(ABORT, 'restore completion refused'); END`).Error)
+			require.NoError(t, common.BusinessWork.HoldOnStartup(1))
+			require.Error(t, m.Recover(t.Context()))
+			state, err := m.store.read()
+			require.NoError(t, err)
+			assert.Equal(t, phase, state.Recovery.Phase)
+			for _, task := range state.Tasks[:len(ids)] {
+				assert.True(t, task.ProjectionPending, "invalidation must commit before the recovery marker can be finalized")
+			}
+			dir := m.store.Dir
+			require.NoError(t, m.store.Close())
+			m.store, err = OpenStore(dir)
+			require.NoError(t, err)
+			require.NoError(t, m.store.db.Exec("DROP TRIGGER refuse_restore_completion").Error)
+			require.NoError(t, common.BusinessWork.HoldOnStartup(2))
+			require.NoError(t, m.Recover(t.Context()))
+			m.projectTasks()
+			assert.Equal(t, common.MaintenanceOpen, common.BusinessWork.Status().Phase)
+			cleared, err := m.ClearTaskLogs(ids)
+			require.NoError(t, err)
+			assert.Zero(t, cleared)
+			require.NoError(t, model.DB.Exec("DROP TRIGGER backup_projection_reject").Error)
+			m.projectTasks()
+			var count int64
+			require.NoError(t, model.DB.Model(&model.SystemTask{}).Where("task_id IN ?", ids).Count(&count).Error)
+			assert.EqualValues(t, len(ids), count)
+			cleared, err = m.ClearTaskLogs(ids)
+			require.NoError(t, err)
+			assert.Equal(t, len(ids), cleared)
+			assert.Zero(t, engine.exports)
+			assert.Zero(t, engine.restores, "committed recovery must never repeat an overwrite for projection repair")
+			assert.Zero(t, remote.calls)
 		})
 	}
 }
@@ -2487,6 +2863,54 @@ func TestRestoreFailureRollsBackBeforeReleasingAndProofCannotReplay(t *testing.T
 			require.NoError(t, err)
 			assert.Equal(t, "failed", state.Recovery.Phase)
 			assert.Equal(t, task.ID, state.ConsumedProofs[tokenHash("one-use-proof")])
+		})
+	}
+}
+
+func TestRestorePluginReloadFailureWaitsForSafeRollback(t *testing.T) {
+	for _, reloadFailures := range []int{1, 2} {
+		t.Run(strconv.Itoa(reloadFailures), func(t *testing.T) {
+			manager, engine, remote := newBackupManagerFixture(t)
+			lifecycle := manager.lifecycle.(*backupTestLifecycle)
+			lifecycle.reloadFailures = reloadFailures
+			require.NoError(t, manager.store.update(func(state *controlState) error {
+				state.Config.Enabled = false
+				return nil
+			}))
+			manifest := addCloudFixture(remote, "snapshot", time.Now().Add(-time.Hour).Unix())
+			preflight, err := manager.Enqueue(t.Context(), TaskPreflight, manifest.ID)
+			require.NoError(t, err)
+			manager.runNext(t.Context())
+			task, _, err := manager.BeginRestore(t.Context(), preflight.ID, "plugin-reload-proof")
+			require.NoError(t, err)
+			manager.runNext(t.Context())
+			assert.Equal(t, 2, engine.restores, "a plugin reload failure restores the verified rollback point")
+			state, err := manager.store.read()
+			require.NoError(t, err)
+			require.NotNil(t, state.Recovery)
+			if reloadFailures == 2 {
+				assert.Zero(t, lifecycle.resumed, "a failed rollback reload cannot release the nodes")
+				assert.Equal(t, "rolling_back", state.Recovery.Phase)
+				require.NoError(t, verifyLocal(t.Context(), state.Recovery.RollbackPath, state.Recovery.Rollback))
+				status, err := manager.Task(task.ID)
+				require.NoError(t, err)
+				assert.Equal(t, "running", status.Status)
+				assert.Equal(t, "rolling_back", status.Phase)
+				requests := remote.calls
+				lifecycle.reloadFailures = 0
+				manager.runNext(t.Context())
+				assert.Equal(t, requests, remote.calls, "local compensation does not need R2")
+			}
+			status, err := manager.Task(task.ID)
+			require.NoError(t, err)
+			assert.Equal(t, "failed", status.Status)
+			assert.Equal(t, "Failed to load plugins", status.Error)
+			assert.Equal(t, "The previous database was recovered", status.Result)
+			assert.Equal(t, 1, lifecycle.resumed, "service is released only after the rollback reload succeeds")
+			state, err = manager.store.read()
+			require.NoError(t, err)
+			assert.Equal(t, "failed", state.Recovery.Phase)
+			assert.Len(t, state.ConsumedProofs, 1)
 		})
 	}
 }
@@ -3043,6 +3467,7 @@ func TestUploadReceiptsSettledBeforeAnotherRetryUsesLastSlot(t *testing.T) {
 }
 
 func TestElapsedScheduleCoalescesMissedSlotsAndPersistsDeadline(t *testing.T) {
+	backupProjectionFixture(t)
 	m, _, r := newBackupManagerFixture(t)
 	start := time.Now().Unix()
 	slot := start - 305
@@ -3143,6 +3568,7 @@ func TestLocalUpdateFailureKeepsPriorCopyAndReconcilesAfterReopen(t *testing.T) 
 }
 
 func TestIdleDisabledWorkerExpiresPreflightLocally(t *testing.T) {
+	backupProjectionFixture(t)
 	m, _, r := newBackupManagerFixture(t)
 	manifest := addCloudFixture(r, "test snapshot", time.Now().Unix())
 	require.NoError(t, m.store.update(func(s *controlState) error {
@@ -3173,6 +3599,7 @@ func TestIdleDisabledWorkerExpiresPreflightLocally(t *testing.T) {
 }
 
 func TestFailedReconciliationKeepsOtherUploadStagingAndBudget(t *testing.T) {
+	backupProjectionFixture(t)
 	m, _, r := newBackupManagerFixture(t)
 	cloud := addCloudFixture(r, "response lost", time.Now().Unix())
 	waiting := addCloudFixture(r, "waiting", time.Now().Unix())
@@ -3220,6 +3647,7 @@ func TestFailedReconciliationKeepsOtherUploadStagingAndBudget(t *testing.T) {
 }
 
 func TestRetentionSchedulesOrphanAndPreservesCleanupDeadline(t *testing.T) {
+	backupProjectionFixture(t)
 	m, _, r := newBackupManagerFixture(t)
 	days := 1
 	now := time.Now().Unix()
@@ -3625,4 +4053,506 @@ func TestLegacyDetachedQuotaReservationSurvivesRepeatedOpen(t *testing.T) {
 	assert.Equal(t, start.Unix(), state.DetachedUploads[0].ReservedAt)
 	assert.Zero(t, state.reservedUploads("", start.Add(48*time.Hour)))
 	assert.Empty(t, state.SuccessfulUploads)
+}
+
+func TestPendingUploadKeepsItsDailySlotWhileCompletionIsStillInFlight(t *testing.T) {
+	m, engine, cloud := newBackupManagerFixture(t)
+	config, err := fixtureConfig(m)
+	require.NoError(t, err)
+	config.Enabled, config.DailyLimit = false, 1
+	_, err = m.SaveConfig(ConfigInput{Config: config})
+	require.NoError(t, err)
+	cloud.uploadResponseLost = true
+	first, err := m.Enqueue(t.Context(), TaskBackup, "")
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	task, err := m.Task(first.ID)
+	require.NoError(t, err)
+	require.Equal(t, "failed", task.Status)
+	state, err := m.store.read()
+	require.NoError(t, err)
+	require.Len(t, state.Uploads, 1)
+	intent := slices.Collect(maps.Values(state.Uploads))[0]
+	bytesInFlight := cloud.content[intent.Manifest.ID]
+	delete(cloud.content, intent.Manifest.ID)
+	cloud.uploadResponseLost = false
+	cloud.afterList = func() {
+		cloud.afterList = nil
+		cloud.content[intent.Manifest.ID] = bytesInFlight
+	}
+	next, err := m.Enqueue(t.Context(), TaskBackup, "")
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	task, err = m.Task(next.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "failed", task.Status)
+	assert.Contains(t, task.Error, "reserved for unverified backups")
+	assert.Equal(t, 1, engine.exports)
+	assert.Equal(t, 1, cloud.uploads)
+	state, err = m.store.read()
+	require.NoError(t, err)
+	assert.Contains(t, state.Uploads, intent.Manifest.ID)
+	assert.Empty(t, state.SuccessfulUploads)
+	require.FileExists(t, intent.Path)
+	_, err = m.Enqueue(t.Context(), TaskBackup, "")
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	state, err = m.store.read()
+	require.NoError(t, err)
+	require.Len(t, state.SuccessfulUploads, 1)
+	assert.Contains(t, state.SuccessfulUploads, intent.Manifest.ID)
+	assert.Empty(t, state.Uploads)
+	assert.Equal(t, 1, cloud.uploads)
+}
+
+func TestReconciliationKeepsIntentWhenRemoteIdentityChangesBetweenTasks(t *testing.T) {
+	for _, change := range []string{"namespace", "multipart under a different namespace", "manifest"} {
+		t.Run(change, func(t *testing.T) {
+			m, _, cloud := newBackupManagerFixture(t)
+			cloud.uploadResponseLost = true
+			_, err := m.Enqueue(t.Context(), TaskBackup, "")
+			require.NoError(t, err)
+			m.runNext(t.Context())
+			state, err := m.store.read()
+			require.NoError(t, err)
+			require.Len(t, state.Uploads, 1)
+			intent := slices.Collect(maps.Values(state.Uploads))[0]
+			id := intent.Manifest.ID
+			replacement := intent.Manifest
+			if change == "manifest" {
+				replacement.SnapshotAt--
+			} else {
+				cloud.namespace = uuid.NewString()
+				replacement.DeploymentID = cloud.namespace
+			}
+			cloud.objects[id] = replacement
+			part := multipartObject{Key: state.Config.Prefix + "/archives/" + id + ".archive", ID: "replacement-upload", Size: 1}
+			if change == "multipart under a different namespace" {
+				delete(cloud.content, id)
+				cloud.multipart = []multipartObject{part}
+			}
+			require.NoError(t, m.store.update(func(s *controlState) error {
+				intent.Attempts, intent.RetryAt = 3, 1
+				s.Uploads[id] = intent
+				return nil
+			}))
+			m.runNext(t.Context())
+			state, err = m.store.read()
+			require.NoError(t, err)
+			assert.Contains(t, state.Uploads, id)
+			assert.Empty(t, state.SuccessfulUploads)
+			assert.Empty(t, cloud.aborted)
+			assert.Equal(t, replacement, cloud.objects[id])
+			assert.Equal(t, 1, cloud.uploads)
+			require.FileExists(t, intent.Path)
+		})
+	}
+}
+
+func TestExistingBackupVolumeCannotInitializeEmptyControlState(t *testing.T) {
+	for _, damage := range []string{"missing database", "missing row", "empty document", "missing recovery field", "orphaned rollback"} {
+		t.Run(damage, func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := OpenStore(dir)
+			require.NoError(t, err)
+			require.NoError(t, s.update(func(state *controlState) error {
+				state.Recovery = &recoveryRecord{TaskID: uuid.NewString(), Phase: "restoring"}
+				state.SuccessfulUploads[uuid.NewString()] = time.Now().Unix()
+				return nil
+			}))
+			key := filepath.Join(dir, "control", "credential.key")
+			db := filepath.Join(dir, "control", "state.sqlite")
+			proof := filepath.Join(dir, "work", "example.rollback")
+			require.NoError(t, os.WriteFile(proof, []byte("rollback evidence"), 0600))
+			switch damage {
+			case "missing row":
+				require.NoError(t, s.db.Delete(&controlDocument{}, 1).Error)
+			case "empty document", "missing recovery field":
+				value := "{}"
+				if damage == "missing recovery field" {
+					value = `{"deployment_id":"` + uuid.NewString() + `"}`
+				}
+				require.NoError(t, s.db.Model(&controlDocument{}).Where("id = ?", 1).Update("value", value).Error)
+			}
+			require.NoError(t, s.Close())
+			if damage == "missing database" || damage == "orphaned rollback" {
+				require.NoError(t, os.Remove(db))
+			}
+			if damage == "orphaned rollback" {
+				require.NoError(t, os.Remove(key))
+			}
+			required, err := InspectRecoveryRequired(dir)
+			assert.Error(t, err)
+			assert.True(t, required)
+			reopened, err := OpenStore(dir)
+			if reopened != nil {
+				require.NoError(t, reopened.Close())
+			}
+			require.Error(t, err)
+			data, err := os.ReadFile(proof)
+			require.NoError(t, err)
+			assert.Equal(t, "rollback evidence", string(data))
+			if damage == "missing database" || damage == "orphaned rollback" {
+				assert.NoFileExists(t, db)
+			}
+			if damage == "orphaned rollback" {
+				assert.NoFileExists(t, key)
+			}
+		})
+	}
+}
+
+func TestR2ChangesAfterListingPreserveArchiveAndManifest(t *testing.T) {
+	for _, change := range []string{"archive replaced", "manifest replaced", "orphan archive returned", "manifest write raced", "archive raced after head", "manifest raced after head"} {
+		t.Run(change, func(t *testing.T) {
+			manager, _, fixture := newBackupManagerFixture(t)
+			config, err := fixtureConfig(manager)
+			require.NoError(t, err)
+			manifest := addCloudFixture(fixture, "archive", time.Now().Unix())
+			key := config.Prefix + "/archives/" + manifest.ID
+			marker, err := common.Marshal(map[string]any{"format": "new-api-database-backup", "version": ArchiveVersion, "deployment_id": fixture.namespace})
+			require.NoError(t, err)
+			metadata, err := common.Marshal(manifest)
+			require.NoError(t, err)
+			var mutations atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case strings.HasSuffix(req.URL.Path, "/namespace.json"):
+					_, _ = w.Write(marker)
+				case req.URL.Query().Get("list-type") == "2":
+					objects := "<Contents><Key>" + key + ".json</Key><Size>500</Size><ETag>&quot;metadata&quot;</ETag></Contents>"
+					if change != "orphan archive returned" {
+						objects = "<Contents><Key>" + key + ".archive</Key><Size>7</Size><ETag>&quot;archive&quot;</ETag></Contents>" + objects
+					}
+					_, _ = io.WriteString(w, "<ListBucketResult>"+objects+"</ListBucketResult>")
+				case req.URL.Query().Has("uploads"):
+					_, _ = io.WriteString(w, "<ListMultipartUploadsResult/>")
+				case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, ".json"):
+					w.Header().Set("ETag", `"metadata"`)
+					_, _ = w.Write(metadata)
+				case req.Method == http.MethodHead:
+					tag := `"archive"`
+					if strings.HasSuffix(req.URL.Path, ".json") {
+						tag = `"metadata"`
+					}
+					if change == "archive replaced" && tag == `"archive"` || change == "manifest replaced" && tag == `"metadata"` {
+						tag = `"replacement"`
+					}
+					w.Header().Set("ETag", tag)
+					if previous := req.Header.Get("If-Match"); previous != "" && previous != tag {
+						w.WriteHeader(http.StatusPreconditionFailed)
+					}
+				case req.Method == http.MethodPut:
+					_, _ = io.Copy(io.Discard, req.Body)
+					if req.Header.Get("If-Match") == `"metadata"` {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+						return
+					}
+					mutations.Add(1)
+				case req.Method == http.MethodDelete:
+					tag := `"archive"`
+					if strings.HasSuffix(req.URL.Path, ".json") {
+						tag = `"metadata"`
+					}
+					assert.Equal(t, tag, req.Header.Get("If-Match"), "a change after HEAD must be protected by conditional DELETE")
+					if change == "archive raced after head" && tag == `"archive"` || change == "manifest raced after head" && tag == `"metadata"` {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+						return
+					}
+					mutations.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, req)
+				}
+			}))
+			t.Cleanup(server.Close)
+			raw, err := newR2(config, fixture.namespace, nil)
+			require.NoError(t, err)
+			r := raw.(*r2Remote)
+			options := r.client.Options()
+			options.BaseEndpoint, options.HTTPClient, options.Retryer = aws.String(server.URL), server.Client(), aws.NopRetryer{}
+			r.client = s3.New(options)
+			inv, err := r.List(t.Context())
+			require.NoError(t, err)
+			switch change {
+			case "manifest write raced":
+				manifest.VerifiedAt++
+				err = r.PutManifest(t.Context(), manifest)
+			case "orphan archive returned":
+				require.Len(t, inv.OrphanManifests, 1)
+				err = r.DeleteManifest(t.Context(), inv.OrphanManifests[0])
+			default:
+				require.Len(t, inv.Backups, 1)
+				var deleted deleteResult
+				deleted, err = r.Delete(t.Context(), inv.Backups[0].Manifest)
+				assert.Equal(t, change == "manifest raced after head", deleted.ArchiveDeleted)
+				assert.False(t, deleted.ManifestDeleted)
+			}
+			require.ErrorIs(t, err, errRemoteChanged)
+			if change == "manifest raced after head" {
+				assert.EqualValues(t, 1, mutations.Load(), "the replaced manifest must survive a partial deletion")
+			} else {
+				assert.Zero(t, mutations.Load())
+			}
+		})
+	}
+}
+
+func TestLocalRepairKeepsPreviousBytesWhenAnIDIsReused(t *testing.T) {
+	manager, _, cloud := newBackupManagerFixture(t)
+	original := addCloudFixture(cloud, "original", time.Now().Unix())
+	path := filepath.Join(manager.store.Dir, "work", original.ID+".archive")
+	require.NoError(t, os.WriteFile(path, cloud.content[original.ID], 0600))
+	retainFixture(t, manager, path, original)
+	replacement := addCloudFixture(cloud, "replacement", original.SnapshotAt+1)
+	delete(cloud.objects, replacement.ID)
+	cloud.content[original.ID] = cloud.content[replacement.ID]
+	delete(cloud.content, replacement.ID)
+	replacement.ID = original.ID
+	cloud.objects[original.ID] = replacement
+	task, err := manager.Enqueue(t.Context(), TaskLocalRepair, "")
+	require.NoError(t, err)
+	manager.runNext(t.Context())
+	task, err = manager.Task(task.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "failed", task.Status)
+	state, err := manager.store.read()
+	require.NoError(t, err)
+	require.NotNil(t, state.Local)
+	assert.Equal(t, original.SHA256, state.Local.SHA256)
+	require.NoError(t, verifyLocal(t.Context(), state.Local.Path, original))
+}
+
+func TestR2ProbeCleanupSurvivesTaskCancellation(t *testing.T) {
+	manager, _, _ := newBackupManagerFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var exists atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method {
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, req.Body)
+			exists.Store(true)
+			cancel() // The write committed, but the task no longer has a response.
+		case http.MethodDelete:
+			exists.Store(false)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	t.Cleanup(server.Close)
+	manager.remoteFactory = func(config Config, namespace string, guard func() error) (remote, error) {
+		storage, err := newR2(config, namespace, guard)
+		if err != nil {
+			return nil, err
+		}
+		r := storage.(*r2Remote)
+		options := r.client.Options()
+		options.BaseEndpoint = aws.String(server.URL)
+		options.HTTPClient = &http.Client{Transport: guardedTransport{base: server.Client().Transport, guard: guard}}
+		options.Retryer = aws.NopRetryer{}
+		r.client = s3.New(options)
+		return r, nil
+	}
+	config, err := fixtureConfig(manager)
+	require.NoError(t, err)
+	storage, err := manager.remoteFor(ctx, config)
+	require.NoError(t, err)
+	defer storage.Close()
+	require.Error(t, storage.Test(ctx))
+	assert.False(t, exists.Load(), "the committed probe needs cleanup even when its task is cancelled")
+}
+
+func TestR2OperationReleasesItsIdleConnection(t *testing.T) {
+	for _, failure := range []bool{false, true} {
+		t.Run(strconv.FormatBool(failure), func(t *testing.T) {
+			manager, _, _ := newBackupManagerFixture(t)
+			closed := make(chan struct{}, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				if failure {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, "<Error><Code>ServiceUnavailable</Code></Error>")
+					return
+				}
+				_, _ = io.WriteString(w, "<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>")
+			}))
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					select {
+					case closed <- struct{}{}:
+					default:
+					}
+				}
+			}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+			manager.remoteFactory = func(config Config, namespace string, guard func() error) (remote, error) {
+				storage, err := newR2(config, namespace, guard)
+				if err != nil {
+					return nil, err
+				}
+				r := storage.(*r2Remote)
+				options := r.client.Options()
+				transport := server.Client().Transport.(*http.Transport).Clone()
+				options.BaseEndpoint = aws.String(server.URL)
+				options.HTTPClient = &http.Client{Transport: guardedTransport{base: transport, guard: guard}}
+				options.Retryer = aws.NopRetryer{}
+				r.client = s3.New(options)
+				return r, nil
+			}
+			config, err := fixtureConfig(manager)
+			require.NoError(t, err)
+			_, _, err = manager.ListBuckets(t.Context(), ConfigInput{Config: config})
+			if failure {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			select {
+			case <-closed:
+			case <-ctx.Done():
+				t.Fatal("completed R2 operation retained its private HTTP connection")
+			}
+		})
+	}
+}
+
+func TestRestoreTaskReconciliationSurvivesRestartAndAnotherRestore(t *testing.T) {
+	backupProjectionFixture(t)
+	m, engine, remote := newBackupManagerFixture(t)
+	manifest := addCloudFixture(remote, "snapshot", time.Now().Add(-time.Hour).Unix())
+	preflightTask, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	_, found, err := m.RestoreTaskForPreflight(preflightTask.ID)
+	require.NoError(t, err)
+	assert.False(t, found, "an unconsumed preflight has no restore result")
+	task, _, err := m.BeginRestore(t.Context(), preflightTask.ID, "first-verified-proof")
+	require.NoError(t, err)
+	actual, found, err := m.RestoreTaskForPreflight(preflightTask.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, task, actual)
+	assert.Equal(t, preflightTask.ID, actual.PreflightID)
+	_, found, err = m.RestoreTaskForPreflight(uuid.NewString())
+	require.NoError(t, err)
+	assert.False(t, found, "a different preflight cannot be mistaken for this restore")
+	deleted, err := m.ClearTaskLogs([]string{preflightTask.ID})
+	require.NoError(t, err)
+	assert.Equal(t, 1, deleted, "the consumed preflight log no longer owns the restore")
+	m.runNext(t.Context())
+	actual, found, err = m.RestoreTaskForPreflight(preflightTask.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, "succeeded", actual.Status)
+	dir := m.store.Dir
+	require.NoError(t, m.store.Close())
+	m.store, err = OpenStore(dir)
+	require.NoError(t, err)
+	actual, found, err = m.RestoreTaskForPreflight(preflightTask.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, task.ID, actual.ID)
+	assert.Equal(t, "succeeded", actual.Status)
+	nextPreflight, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	nextRestore, _, err := m.BeginRestore(t.Context(), nextPreflight.ID, "second-verified-proof")
+	require.NoError(t, err)
+	actual, found, err = m.RestoreTaskForPreflight(preflightTask.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, task.ID, actual.ID, "a newer recovery record cannot replace this preflight's result")
+	assert.Equal(t, "succeeded", actual.Status)
+	assert.NotEqual(t, nextRestore.ID, actual.ID)
+	assert.Equal(t, 1, engine.restores, "reconciling a lost response never replays a restore")
+}
+
+func TestRestoreTaskReconciliationReadsLegacyRecoveryRecord(t *testing.T) {
+	m, _, remote := newBackupManagerFixture(t)
+	manifest := addCloudFixture(remote, "snapshot", time.Now().Add(-time.Hour).Unix())
+	preflight, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	task, _, err := m.BeginRestore(t.Context(), preflight.ID, "verified-proof")
+	require.NoError(t, err)
+	require.NoError(t, m.store.update(func(state *controlState) error {
+		for i := range state.Tasks {
+			state.Tasks[i].PreflightID = ""
+		}
+		return nil
+	}))
+	actual, found, err := m.RestoreTaskForPreflight(preflight.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, task.ID, actual.ID)
+	_, found, err = m.RestoreTaskForPreflight("")
+	require.NoError(t, err)
+	assert.False(t, found)
+}
+
+func TestManifestDeletionIntentCannotDeleteNewSnapshotWithSameDigest(t *testing.T) {
+	for _, refreshInventory := range []bool{true, false} {
+		t.Run("refresh inventory="+strconv.FormatBool(refreshInventory), func(t *testing.T) {
+			manager, _, remote := newBackupManagerFixture(t)
+			original := addCloudFixture(remote, "unchanged database bytes", time.Now().Add(-8*24*time.Hour).Unix())
+			require.NoError(t, manager.store.update(func(state *controlState) error {
+				days := 7
+				state.Config.RetentionDays = &days
+				return nil
+			}))
+			config, err := fixtureConfig(manager)
+			require.NoError(t, err)
+			task, err := manager.Enqueue(t.Context(), TaskInventory, "")
+			require.NoError(t, err)
+			inv, err := remote.List(t.Context())
+			require.NoError(t, err)
+			require.Len(t, inv.Backups, 1)
+			remote.manifestDeleteError = true
+			deleted, err := manager.deleteBackup(t.Context(), remote, inv.Backups[0], inv, config, true)
+			require.Error(t, err)
+			assert.True(t, deleted.ArchiveDeleted)
+			assert.False(t, deleted.ManifestDeleted)
+			dir := manager.store.Dir
+			require.NoError(t, manager.store.Close())
+			manager.store, err = OpenStore(dir)
+			require.NoError(t, err)
+			state, err := manager.store.read()
+			require.NoError(t, err)
+			assert.Equal(t, original, state.PendingManifestDeletes[original.ID])
+			require.NotNil(t, state.Local)
+			require.NoError(t, verifyLocal(t.Context(), state.Local.Path, original))
+
+			// The same bytes can belong to a newer snapshot with a new retention
+			// boundary. An old deletion intent must not authorize that metadata.
+			replacement := original
+			replacement.SnapshotAt = time.Now().Unix()
+			remote.objects[original.ID] = replacement
+			remote.manifestDeleteError = false
+			if refreshInventory {
+				inv, err = manager.inventory(t.Context(), remote, task.ID, config)
+			} else {
+				inv, err = remote.List(t.Context())
+			}
+			require.NoError(t, err)
+			removed, err := manager.deletePendingManifests(t.Context(), remote, inv, config, true)
+			require.NoError(t, err)
+			assert.False(t, removed)
+			assert.Equal(t, replacement, remote.objects[original.ID], "the newer unexpired manifest must survive the old deletion retry")
+			state, err = manager.store.read()
+			require.NoError(t, err)
+			if refreshInventory {
+				assert.NotContains(t, state.PendingManifestDeletes, original.ID, "inventory retires the superseded deletion intent")
+			} else {
+				assert.Equal(t, original, state.PendingManifestDeletes[original.ID], "the deletion guard does not silently acknowledge another archive")
+			}
+		})
+	}
 }

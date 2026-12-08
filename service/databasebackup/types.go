@@ -87,20 +87,24 @@ type Backup struct {
 }
 
 type Task struct {
-	Cleanup        *CleanupResult  `json:"cleanup,omitempty"`
-	Manual         bool            `json:"manual,omitempty"`
-	ConfigRevision int64           `json:"config_revision,omitempty"`
-	ID             string          `json:"task_id"`
-	Type           string          `json:"type"`
-	Status         string          `json:"status"`
-	Phase          string          `json:"phase"`
-	Progress       int             `json:"progress"`
-	BackupID       string          `json:"backup_id"`
-	CreatedAt      int64           `json:"created_at"`
-	UpdatedAt      int64           `json:"updated_at"`
-	Error          string          `json:"error"`
-	ErrorMessage   *common.Message `json:"error_message,omitempty"`
-	Result         string          `json:"result"`
+	// Kept in the independent control store until the main database confirms
+	// this terminal receipt. Older records retain their existing cleanup policy.
+	ProjectionPending bool            `json:"projection_pending,omitempty"`
+	Cleanup           *CleanupResult  `json:"cleanup,omitempty"`
+	Manual            bool            `json:"manual,omitempty"`
+	ConfigRevision    int64           `json:"config_revision,omitempty"`
+	ID                string          `json:"task_id"`
+	Type              string          `json:"type"`
+	Status            string          `json:"status"`
+	Phase             string          `json:"phase"`
+	Progress          int             `json:"progress"`
+	BackupID          string          `json:"backup_id"`
+	PreflightID       string          `json:"preflight_id,omitempty"`
+	CreatedAt         int64           `json:"created_at"`
+	UpdatedAt         int64           `json:"updated_at"`
+	Error             string          `json:"error"`
+	ErrorMessage      *common.Message `json:"error_message,omitempty"`
+	Result            string          `json:"result"`
 }
 
 func (task Task) terminal() bool {

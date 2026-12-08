@@ -120,6 +120,29 @@ func (m *Manager) Preflight(id string) (Preflight, error) {
 	return preflight.Preflight, nil
 }
 
+// RestoreTaskForPreflight reconciles an uncertain execute response through the
+// existing root-session endpoint. It grants no independent progress credential
+// and never replays the consumed authorization or the restore itself.
+func (m *Manager) RestoreTaskForPreflight(id string) (Task, bool, error) {
+	state, err := m.store.read()
+	if err != nil {
+		return Task{}, false, err
+	}
+	if id == "" {
+		return Task{}, false, nil
+	}
+	var legacyTaskID string
+	if record := state.Recovery; record != nil && record.Preflight.ID == id {
+		legacyTaskID = record.TaskID
+	}
+	for _, task := range state.Tasks {
+		if task.Type == TaskRestore && (task.PreflightID == id || task.ID == legacyTaskID) {
+			return task, true, nil
+		}
+	}
+	return Task{}, false, nil
+}
+
 func (m *Manager) checkRestoreSpace(ctx context.Context, manifest Manifest, targetName string) error {
 	needed := manifest.Size * 2
 	if engine, ok := m.engine.(interface {
@@ -200,6 +223,7 @@ func (m *Manager) BeginRestore(ctx context.Context, preflightID, proof string) (
 			return err
 		}
 		task = appendTask(state, TaskRestore, preflight.BackupID)
+		task.PreflightID = preflightID
 		// Only this proof-consuming path can authorize an actual restore. The
 		// scheduling switch controls unattended work, not this confirmed action.
 		task.Manual = true
@@ -328,15 +352,21 @@ func (m *Manager) executeRestore(ctx context.Context, task Task) error {
 			return m.cancelBeforeOverwrite(ctx, task.ID, err)
 		}
 	}
-	if err = m.store.update(func(state *controlState) error {
+	// Serialize with projection acknowledgments from the previous database.
+	// The frozen gate prevents any new projection until the replacement is safe.
+	m.projectionMu.Lock()
+	err = m.store.update(func(state *controlState) error {
 		if state.Recovery == nil || state.Recovery.TaskID != task.ID || state.Recovery.Phase != "frozen" {
 			return errors.New("Restore recovery record is missing")
 		}
 		state.Recovery.Rollback = rollback
 		state.Recovery.RollbackPath = rollbackPath
 		state.Recovery.Phase = "restoring"
+		state.invalidateTaskProjections()
 		return nil
-	}); err != nil {
+	})
+	m.projectionMu.Unlock()
+	if err != nil {
 		return m.cancelBeforeOverwrite(ctx, task.ID, err)
 	}
 	if err = m.applyRestore(ctx, task.ID, record.Preflight); err != nil {
@@ -384,6 +414,7 @@ func (m *Manager) rollback(ctx context.Context, taskID string, cause error) erro
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Hour)
 	defer cancel()
 	var record recoveryRecord
+	m.projectionMu.Lock()
 	err := m.store.update(func(state *controlState) error {
 		r := state.Recovery
 		if r == nil || r.TaskID != taskID {
@@ -393,12 +424,14 @@ func (m *Manager) rollback(ctx context.Context, taskID string, cause error) erro
 			return errors.New("Unknown database restore recovery phase")
 		}
 		r.Phase = "rolling_back"
+		state.invalidateTaskProjections()
 		if r.Failure == nil && !errors.As(cause, &r.Failure) {
 			r.Failure = common.NewMessage(cause.Error())
 		}
 		record = *r
 		return nil
 	})
+	m.projectionMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -480,6 +513,7 @@ func (m *Manager) finishRestore(taskID string, cause error) error {
 var errRestoreInterrupted = errors.New("The database restore was interrupted")
 
 func (r *recoveryRecord) finishTask(task *Task, rolledBack bool) {
+	task.ProjectionPending = true
 	task.UpdatedAt = time.Now().Unix()
 	task.Phase = r.Phase
 	if r.Phase == "completed" {
@@ -540,6 +574,21 @@ func (m *Manager) Recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Older executors may have committed the database without persisting
+	// projection invalidation. Persist it before the committed marker can be
+	// finalized, so another restart cannot lose the reconstruction obligation.
+	committed := state.Recovery != nil && (state.Recovery.Phase == "committed" || state.Recovery.Phase == "rollback_committed")
+	if committed {
+		m.projectionMu.Lock()
+		err = m.store.update(func(state *controlState) error {
+			state.invalidateTaskProjections()
+			return nil
+		})
+		m.projectionMu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
 	if record := state.Recovery; record != nil && record.Phase != "completed" && record.Phase != "failed" {
 		if err = m.recoverRestore(ctx, record); err != nil {
 			return err
@@ -560,6 +609,7 @@ func (m *Manager) Recover(ctx context.Context) error {
 				continue
 			}
 			task.Status, task.Phase = "failed", "failed"
+			task.ProjectionPending = true
 			task.Error = "The executor restarted; remote uploads will be reconciled when enabled"
 			task.UpdatedAt = time.Now().Unix()
 		}
@@ -582,6 +632,7 @@ func (m *Manager) Recover(ctx context.Context) error {
 			appendTask(state, TaskPreflight, "")
 			task := &state.Tasks[len(state.Tasks)-1]
 			task.Status, task.Phase, task.Error = "failed", "failed", cleanupErr.Error()
+			task.ProjectionPending = true
 			_ = errors.As(cleanupErr, &task.ErrorMessage)
 			return nil
 		}); err != nil {
