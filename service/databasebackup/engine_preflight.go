@@ -30,9 +30,23 @@ type enginePreflightMarker struct {
 // marker makes a server-side scratch database discoverable after an executor
 // crash without guessing which similarly named databases belong to this app.
 func CleanupEnginePreflights(ctx context.Context, workDirectory string) error {
-	paths, err := filepath.Glob(filepath.Join(workDirectory, ".engine-preflight-*.json"))
-	if err != nil || len(paths) == 0 {
+	entries, err := os.ReadDir(workDirectory)
+	if err != nil {
 		return err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".engine-preflight-") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		stat, err := entry.Info()
+		if err != nil || !stat.Mode().IsRegular() || stat.Size() > 4096 {
+			return errors.New("An interrupted restore preflight marker could not be read")
+		}
+		paths = append(paths, filepath.Join(workDirectory, entry.Name()))
+	}
+	if len(paths) == 0 {
+		return nil
 	}
 	info, err := NewEngine().Probe(ctx)
 	if err != nil {
@@ -52,10 +66,9 @@ func CleanupEnginePreflights(ctx context.Context, workDirectory string) error {
 			return errors.New("An interrupted restore preflight belongs to a different database")
 		}
 		id, ok := strings.CutPrefix(marker.Database, preflightDatabasePrefix)
-		if !ok || len(id) != 32 {
-			return errors.New("An interrupted restore preflight has an invalid database identity")
-		}
-		if _, err := uuid.Parse(id); err != nil {
+		parsed, parseErr := uuid.Parse(id)
+		if !ok || parseErr != nil || parsed.Version() != 4 || parsed.Variant() != uuid.RFC4122 ||
+			id != strings.ReplaceAll(parsed.String(), "-", "") || filepath.Base(path) != ".engine-preflight-"+marker.Database+".json" {
 			return errors.New("An interrupted restore preflight has an invalid database identity")
 		}
 		if err = dropPreflightDatabase(ctx, db, marker.Engine, marker.Database); err != nil {

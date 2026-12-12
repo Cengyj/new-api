@@ -311,13 +311,16 @@ func appendTask(state *controlState, kind, backupID string) Task {
 	now := time.Now().Unix()
 	task := Task{ID: uuid.NewString(), ConfigRevision: state.Config.Revision, Type: kind, Status: "pending", Phase: "queued", BackupID: backupID, CreatedAt: now, UpdatedAt: now}
 	state.Tasks = append(state.Tasks, task)
-	if len(state.Tasks) > taskLogLimit {
-		for i, t := range state.Tasks {
-			if state.canClearTaskLog(t, now) {
-				state.Tasks = slices.Delete(state.Tasks, i, i+1)
-				break
+	if excess := len(state.Tasks) - taskLogLimit; excess > 0 {
+		// Projection outages can temporarily protect more than the limit.
+		// Once acknowledged, remove the oldest eligible receipts in one pass.
+		state.Tasks = slices.DeleteFunc(state.Tasks, func(t Task) bool {
+			if excess == 0 || !state.canClearTaskLog(t, now) {
+				return false
 			}
-		}
+			excess--
+			return true
+		})
 	}
 	return task
 }
@@ -428,13 +431,20 @@ func (m *Manager) Enqueue(ctx context.Context, kind, backupID string) (Task, err
 	return task, err
 }
 
-func (m *Manager) Task(id string) (Task, error) {
+func (m *Manager) cachedTask(id string) (Task, bool, error) {
 	m.store.mu.Lock()
 	receipt := m.store.receipt
 	m.store.mu.Unlock()
 	if receipt.id == id && receipt.data != nil {
 		var task Task
 		err := common.Unmarshal(receipt.data, &task)
+		return task, true, err
+	}
+	return Task{}, false, nil
+}
+
+func (m *Manager) Task(id string) (Task, error) {
+	if task, found, err := m.cachedTask(id); found {
 		return task, err
 	}
 	state, err := m.store.read()
@@ -496,7 +506,7 @@ func (m *Manager) execute(ctx context.Context, task Task, config Config) error {
 	// work is enabled. With automation off, an explicit backup reconciles
 	// completed uploads for quota accounting but never retries absent objects.
 	if task.Type == TaskInventory && !task.Manual || task.Type == TaskBackup || task.Type == TaskLocalReupload {
-		if err = m.reconcileUploads(ctx, r, task.ID, config); err != nil {
+		if err = m.reconcileUploads(ctx, r, task, config); err != nil {
 			return err
 		}
 	}
@@ -505,7 +515,7 @@ func (m *Manager) execute(ctx context.Context, task Task, config Config) error {
 		_, err = m.inventory(ctx, r, task.ID, config)
 		return err
 	case TaskCleanup:
-		_, err = m.cleanup(ctx, r, task.ID, config)
+		_, err = m.cleanup(ctx, r, task.ID, config, nil)
 		return err
 	case TaskBackup:
 		return m.backup(ctx, r, task, config, false)

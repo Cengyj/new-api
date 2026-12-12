@@ -84,6 +84,8 @@ func startGatewayControlListener() error {
 		return err
 	}
 	files := http.FileServer(http.FS(frontendFS))
+	// Analytics setup replaces indexPage while the recovery listener is live.
+	recoveryPage := indexPage
 	gatewayServer = &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/internal/database-backup/nodes/heartbeat" {
 			if databaseBackupLifecycle == nil {
@@ -110,7 +112,7 @@ func startGatewayControlListener() error {
 			if strings.HasPrefix(r.URL.Path, "/database-backup/restore/") {
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.Header().Set("Cache-Control", "no-store")
-				_, _ = w.Write(indexPage)
+				_, _ = w.Write(recoveryPage)
 				return
 			}
 		}
@@ -462,6 +464,15 @@ func InitResources() error {
 		common.SysError(common.LogText("database backups are unavailable: %s", err))
 	}
 	backupRuntimeContext, stopBackupRuntime = context.WithCancel(context.Background())
+	if databaseBackupLifecycle != nil && databaseBackupLifecycle.IsExecutor() && backupStateExists {
+		taskID, phase, inspectErr := databasebackup.InspectRecovery(backupDirectory)
+		if inspectErr != nil {
+			return inspectErr
+		}
+		if err = databaseBackupLifecycle.CheckRecovery(taskID, phase); err != nil {
+			return err
+		}
+	}
 	if err = startGatewayControlListener(); err != nil {
 		return err
 	}

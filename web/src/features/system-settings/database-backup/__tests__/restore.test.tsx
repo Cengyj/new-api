@@ -238,12 +238,13 @@ it('does not allow an expired preflight to start verification', async () => {
   client.clear()
 })
 
-it.each(['accepted', 'unconfirmed', 'forbidden'] as const)(
+it.each(['accepted', 'delayed', 'unconfirmed', 'forbidden'] as const)(
   'reconciles a lost restore response as %s without submitting the authorization again',
   async (outcome) => {
     const ready = readyPreflight()
     let submitted = false
     let completed = false
+    let submittedReads = 0
     const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === '/api/verify/methods') {
         return {
@@ -263,11 +264,14 @@ it.each(['accepted', 'unconfirmed', 'forbidden'] as const)(
           response: { status: 403, data: { message: 'Access denied' } },
         })
       }
+      if (submitted) submittedReads++
       return {
         data: {
           success: true,
           data:
-            submitted && outcome === 'accepted'
+            submitted &&
+            (outcome === 'accepted' ||
+              (outcome === 'delayed' && submittedReads > 1))
               ? {
                   task: {
                     ...task,
@@ -327,8 +331,10 @@ it.each(['accepted', 'unconfirmed', 'forbidden'] as const)(
     expect(
       screen.queryByRole('button', { name: 'Verify identity and restore' })
     ).not.toBeInTheDocument()
-    if (outcome === 'accepted') {
-      expect(await screen.findByText('Restoring the database')).toBeVisible()
+    if (outcome === 'accepted' || outcome === 'delayed') {
+      expect(
+        await screen.findByText('Restoring the database', {}, { timeout: 4000 })
+      ).toBeVisible()
       completed = true
     } else if (outcome === 'forbidden') {
       expect(await screen.findByText('Access denied')).toBeVisible()
@@ -345,7 +351,7 @@ it.each(['accepted', 'unconfirmed', 'forbidden'] as const)(
     }
     await waitFor(() => expect(refreshButton).toBeEnabled())
     await user.click(refreshButton)
-    if (outcome === 'accepted') {
+    if (outcome === 'accepted' || outcome === 'delayed') {
       expect(await screen.findByText('Completed')).toBeVisible()
     }
     expect(refresh).toHaveBeenCalled()
@@ -508,6 +514,35 @@ it('uses only the restricted status endpoint after refreshing a restore progress
       'Sign in again to access the restored database and current backup settings.'
     )
   ).toBeVisible()
+  client.clear()
+})
+
+it('revalidates the progress cookie before revealing a cached receipt on remount', async () => {
+  const client = createAppQueryClient()
+  client.setQueryData(['database-restore-status', 'restore-one'], {
+    ...task,
+    type: 'database_restore',
+    status: 'succeeded',
+    phase: 'completed',
+    result: 'Private previous receipt',
+  })
+  const get = vi
+    .spyOn(api, 'get')
+    .mockRejectedValue({ response: { status: 401 } })
+  await renderBackupView(<DatabaseRestoreStatus id='restore-one' />, client)
+  expect(screen.queryByText('Private previous receipt')).not.toBeInTheDocument()
+  expect(
+    await screen.findByText(
+      'Restore status is temporarily unavailable or this access has expired.'
+    )
+  ).toBeVisible()
+  expect(get).toHaveBeenCalledExactlyOnceWith(
+    '/api/database-backup/restore-status/restore-one',
+    expect.objectContaining({
+      skipAuthRefresh: true,
+      timeout: expect.any(Number),
+    })
+  )
   client.clear()
 })
 

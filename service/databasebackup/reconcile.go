@@ -12,7 +12,7 @@ import (
 // Reconciliation runs in the serialized worker. With automation off, an
 // explicit backup only finishes receipts for existing objects; it never retries
 // an absent archive. An explicit inventory refresh does not call this method.
-func (m *Manager) reconcileUploads(ctx context.Context, r remote, taskID string, config Config) (resultErr error) {
+func (m *Manager) reconcileUploads(ctx context.Context, r remote, task Task, config Config) (resultErr error) {
 	state, err := m.store.read()
 	if err != nil {
 		return err
@@ -43,7 +43,7 @@ func (m *Manager) reconcileUploads(ctx context.Context, r remote, taskID string,
 	if err = m.invalidateBucketUsage(ctx, config); err != nil {
 		return err
 	}
-	inv, err := m.inventory(ctx, r, taskID, config)
+	inv, err := m.inventory(ctx, r, task.ID, config)
 	if err != nil {
 		return err
 	}
@@ -64,7 +64,7 @@ func (m *Manager) reconcileUploads(ctx context.Context, r remote, taskID string,
 			if present[id] != settleExisting {
 				continue
 			}
-			if err := m.reconcileUpload(ctx, r, taskID, config, id, inv, present[id]); err != nil {
+			if err := m.reconcileUpload(ctx, r, task, config, id, inv, present[id]); err != nil {
 				return err
 			}
 		}
@@ -72,7 +72,7 @@ func (m *Manager) reconcileUploads(ctx context.Context, r remote, taskID string,
 	return nil
 }
 
-func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, config Config, id string, inv inventory, present bool) error {
+func (m *Manager) reconcileUpload(ctx context.Context, r remote, task Task, config Config, id string, inv inventory, present bool) error {
 	state, err := m.store.read()
 	if err != nil {
 		return err
@@ -93,6 +93,20 @@ func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, 
 	if file, listed := inv.manifests[id]; listed && !file.manifest.sameArchive(intent.Manifest) {
 		return errRemoteChanged
 	}
+	// An explicit resend owns this same ID even during retry backoff or
+	// with scheduling disabled. Release its unfinished parts before backup
+	// re-lists and plans rotation. Keep the intent until the next PUT.
+	if !present && task.Type == TaskLocalReupload && state.Local != nil && state.Local.ID == id {
+		local := state.Local.Manifest
+		local.DeploymentID = intent.Manifest.DeploymentID
+		if !local.sameArchive(intent.Manifest) {
+			return errRemoteChanged
+		}
+		if err = verifyLocal(ctx, state.Local.Path, local); err != nil {
+			return err
+		}
+		return abortArchiveParts(ctx, r, inv, config, id)
+	}
 	if !present {
 		if !config.Enabled {
 			if intent.ReceiptOnly && !slices.ContainsFunc(inv.Multipart, func(part multipartObject) bool {
@@ -105,9 +119,27 @@ func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, 
 		if !intent.ReceiptOnly && intent.Attempts < 3 && intent.RetryAt > time.Now().Unix() {
 			return nil
 		}
-		if intent.ReceiptOnly || intent.Attempts >= 3 || verifyLocal(ctx, intent.Path, intent.Manifest) != nil {
+		discard := intent.ReceiptOnly || intent.Attempts >= 3
+		if !discard {
+			switch err := verifyLocal(ctx, intent.Path, intent.Manifest); err {
+			case nil:
+			case errArchiveMissing, errLocalSize, errLocalChecksum:
+				discard = true
+			default:
+				// An I/O failure does not prove the staged archive was lost.
+				return err
+			}
+		}
+		if discard {
 			if err = abortArchiveParts(ctx, r, inv, config, id); err != nil {
 				return err
+			}
+			latest, err := m.inventory(ctx, r, task.ID, config)
+			if err != nil {
+				return err
+			}
+			if slices.ContainsFunc(latest.Backups, func(b Backup) bool { return b.ID == id }) {
+				return errRemoteChanged
 			}
 			return m.retireUpload(ctx, config, id)
 		}
@@ -145,10 +177,24 @@ func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, 
 		if err = abortArchiveParts(ctx, r, inv, config, id); err != nil {
 			return err
 		}
-		inv, err = m.inventory(ctx, r, taskID, config)
+		inv, err = m.inventory(ctx, r, task.ID, config)
 		if err != nil {
 			return err
 		}
+		if file, listed := inv.manifests[id]; listed && !file.manifest.sameArchive(intent.Manifest) {
+			return errRemoteChanged
+		}
+		if inv.Namespace != "" && inv.Namespace != intent.Manifest.DeploymentID {
+			return errRemoteChanged
+		}
+		present = slices.ContainsFunc(inv.Backups, func(b Backup) bool { return b.ID == id })
+		if !present {
+			if err = inv.checkUploadTarget(config, intent.Manifest); err != nil {
+				return err
+			}
+		}
+	}
+	if !present {
 		if inv.UsedBytes > config.CapacityBytes-intent.Manifest.Size {
 			return errors.New("R2 capacity is occupied by objects that cannot be safely removed")
 		}
@@ -166,12 +212,14 @@ func (m *Manager) reconcileUpload(ctx context.Context, r remote, taskID string, 
 		}); err != nil {
 			return err
 		}
-		if err = r.Upload(ctx, intent.Manifest, intent.Path); err != nil {
-			return err
-		}
 	}
 	manifest := intent.Manifest
-	if err = r.Verify(ctx, manifest); err != nil {
+	if present {
+		err = r.Verify(ctx, manifest)
+	} else {
+		err = m.uploadAndVerify(ctx, r, task.ID, &manifest, intent.Path)
+	}
+	if err != nil {
 		if !errors.Is(err, ErrBackupSize) && !errors.Is(err, ErrBackupChecksum) {
 			return err
 		}

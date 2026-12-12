@@ -100,6 +100,38 @@ func (m *Manager) inventory(ctx context.Context, r remote, taskID string, config
 	return inv, err
 }
 
+// The archive ID is also the quota key. Reusing it is safe only for the
+// same snapshot, including its original retention timestamp. An unverified
+// object belongs to reconciliation, never to a new multipart upload.
+func (inv inventory) checkUploadTarget(config Config, manifest Manifest) error {
+	if inv.Namespace != "" {
+		manifest.DeploymentID = inv.Namespace
+	}
+	if pending, ok := inv.uploads[manifest.ID]; ok {
+		if inv.Namespace == "" {
+			manifest.DeploymentID = pending.Manifest.DeploymentID
+		}
+		if !pending.matches(config) || !pending.Manifest.sameArchive(manifest) {
+			return errRemoteChanged
+		}
+	}
+	// Reconciliation has already handled parts for the previous attempt.
+	// A remaining or newly listed upload is not authority to rotate or abort.
+	key := config.Prefix + "/archives/" + manifest.ID + ".archive"
+	if slices.ContainsFunc(inv.Multipart, func(part multipartObject) bool { return part.Key == key }) {
+		return errRemoteChanged
+	}
+	if listed, ok := inv.manifests[manifest.ID]; ok && !listed.manifest.sameArchive(manifest) {
+		return errRemoteChanged
+	}
+	for _, b := range inv.Backups {
+		if b.ID == manifest.ID && (!b.Restorable || !b.Manifest.sameArchive(manifest)) {
+			return errRemoteChanged
+		}
+	}
+	return nil
+}
+
 // An archive awaiting verification is also evidence for the quota ledger.
 func (inv inventory) canDelete(manifest Manifest) bool {
 	_, pending := inv.uploads[manifest.ID]
@@ -162,7 +194,9 @@ func (m *Manager) deleteBackup(ctx context.Context, r remote, backup Backup, inv
 			return err
 		}
 		state.PendingManifestDeletes[backup.ID] = backup.Manifest
-		state.BucketUsageKnown = false
+		// Even if the DELETE succeeds but its receipt cannot be saved, the
+		// previously listed capacity must not survive as a known measurement.
+		state.CapacityKnown, state.BucketUsageKnown = false, false
 		return nil
 	}); err != nil {
 		return deleteResult{}, err
@@ -175,8 +209,6 @@ func (m *Manager) deleteBackup(ctx context.Context, r remote, backup Backup, inv
 		if deleted.ArchiveDeleted {
 			state.UsedBytes = max(int64(0), state.UsedBytes-backup.ActualSize)
 			state.Backups = slices.DeleteFunc(state.Backups, func(item Backup) bool { return item.ID == backup.ID })
-		} else if err != nil {
-			state.CapacityKnown = false
 		}
 		if deleted.ManifestDeleted {
 			delete(state.PendingManifestDeletes, backup.ID)
@@ -186,12 +218,15 @@ func (m *Manager) deleteBackup(ctx context.Context, r remote, backup Backup, inv
 	return deleted, errors.Join(err, storeErr)
 }
 
-func (m *Manager) cleanup(ctx context.Context, r remote, taskID string, config Config) (inventory, error) {
+func (m *Manager) cleanup(ctx context.Context, r remote, taskID string, config Config, incoming *Manifest) (inventory, error) {
 	if !config.Enabled || config.RetentionDays == nil {
 		return inventory{}, nil
 	}
 	result := CleanupResult{LastRunAt: time.Now().Unix()}
 	inv, err := m.inventory(ctx, r, taskID, config)
+	if err == nil && incoming != nil {
+		err = inv.checkUploadTarget(config, *incoming)
+	}
 	if err == nil {
 		var deletedManifests bool
 		deletedManifests, err = m.deletePendingManifests(ctx, r, inv, config, true)
@@ -213,7 +248,7 @@ func (m *Manager) cleanup(ctx context.Context, r remote, taskID string, config C
 				continue
 			}
 			backup := inv.Backups[i]
-			if !inv.canDelete(backup.Manifest) || backup.SnapshotAt > cutoff {
+			if !inv.canDelete(backup.Manifest) || !backup.Manifest.sameArchive(scheduled.Manifest) || backup.SnapshotAt > cutoff {
 				continue
 			}
 			if err = m.taskPhase(taskID, "cleaning", 30); err != nil {

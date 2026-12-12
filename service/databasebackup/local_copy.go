@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,16 +27,21 @@ func checkSpace(dir string, needed int64) error {
 	return nil
 }
 
+var (
+	errLocalSize     = errors.New("Local backup size verification failed")
+	errLocalChecksum = errors.New("Local backup SHA-256 verification failed")
+)
+
 func verifyLocal(ctx context.Context, path string, m Manifest) error {
 	size, digest, err := archiveDigest(ctx, path)
 	if err != nil {
 		return err
 	}
 	if size != m.Size {
-		return errors.New("Local backup size verification failed")
+		return errLocalSize
 	}
 	if digest != m.SHA256 {
-		return errors.New("Local backup SHA-256 verification failed")
+		return errLocalChecksum
 	}
 	return nil
 }
@@ -93,10 +100,18 @@ func (m *Manager) promoteLocal(ctx context.Context, path string, manifest Manife
 			if err := os.Rename(path, latest); err != nil {
 				return err
 			}
-			if err := syncDirectory(filepath.Dir(latest)); err != nil {
-				return err
-			}
 		}
+		// Re-adopting a previous rename must also retry its directory sync.
+		if err := syncDirectory(filepath.Dir(latest)); err != nil {
+			return err
+		}
+		// Only a committed replacement gives cleanup authority over an older
+		// local file. Unknown files (including a rename before a failed commit)
+		// cannot establish that authority by their filename alone.
+		if prev := state.Local; prev != nil && prev.ID != manifest.ID && prev.Path == filepath.Join(m.store.Dir, "latest", prev.ID+".archive") {
+			state.RetiredLocalIDs = append(state.RetiredLocalIDs, prev.ID)
+		}
+		state.RetiredLocalIDs = slices.DeleteFunc(state.RetiredLocalIDs, func(id string) bool { return id == manifest.ID })
 		state.Local = &LocalCopy{Manifest: manifest, Path: latest, Valid: true}
 		state.LocalError = ""
 		return nil
@@ -139,18 +154,23 @@ func (m *Manager) localUpdateFailure(ctx context.Context, config Config) error {
 	return errors.New(message)
 }
 
+var workArchiveName = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(archive|download|restore|reupload|rollback)$`)
+var workToolName = regexp.MustCompile(`^\.(pg-client|mysql-client|pg-restore-list)-[0-9]+$`)
+
 func (m *Manager) cleanupLocalWork(ctx context.Context, verifyRetained bool) error {
 	state, err := m.store.read()
 	if err != nil {
 		return err
 	}
 	keep := map[string]bool{}
+	latest := filepath.Join(m.store.Dir, "latest")
 	for _, intent := range state.DetachedUploads {
 		keep[filepath.Clean(intent.Path)] = true
+		keep[filepath.Join(latest, intent.Manifest.ID+".archive")] = true
 	}
 	for _, intent := range state.Uploads {
 		keep[filepath.Clean(intent.Path)] = true
-		keep[filepath.Join(m.store.Dir, "latest", intent.Manifest.ID+".archive")] = true
+		keep[filepath.Join(latest, intent.Manifest.ID+".archive")] = true
 	}
 	expired := false
 	cutoff := time.Now().Unix()
@@ -173,14 +193,32 @@ func (m *Manager) cleanupLocalWork(ctx context.Context, verifyRetained bool) err
 		return err
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".engine-preflight-") {
-			continue
-		}
 		path := filepath.Join(work, entry.Name())
-		if keep[path] {
+		if keep[path] || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		if err = os.RemoveAll(path); err != nil {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), ".pg-client-") && workToolName.MatchString(entry.Name()) {
+			files, err := os.ReadDir(path)
+			if err != nil {
+				return err
+			}
+			other := false
+			for _, file := range files {
+				if !file.Type().IsRegular() || file.Name() != "pgpass" && file.Name() != "pg_service.conf" {
+					other = true
+					continue
+				}
+				if err = os.Remove(filepath.Join(path, file.Name())); err != nil {
+					return err
+				}
+			}
+			if other {
+				continue
+			}
+		} else if !entry.Type().IsRegular() || !workArchiveName.MatchString(entry.Name()) && !workToolName.MatchString(entry.Name()) {
+			continue
+		}
+		if err = os.Remove(path); err != nil {
 			return err
 		}
 	}
@@ -199,16 +237,11 @@ func (m *Manager) cleanupLocalWork(ctx context.Context, verifyRetained bool) err
 	if state.Local == nil {
 		return nil
 	}
-	latest := filepath.Join(m.store.Dir, "latest")
-	entries, err = os.ReadDir(latest)
-	if err != nil {
-		return err
-	}
 	var retired []string
-	for _, entry := range entries {
-		path := filepath.Join(latest, entry.Name())
-		if path != state.Local.Path && !keep[path] && strings.HasSuffix(entry.Name(), ".archive") {
-			retired = append(retired, path)
+	for _, id := range state.RetiredLocalIDs {
+		path := filepath.Join(latest, id+".archive")
+		if path != state.Local.Path && !keep[path] && uuid.Validate(id) == nil {
+			retired = append(retired, id)
 		}
 	}
 	// Re-hash before removing any redundant copy. Ordinary history and
@@ -234,10 +267,27 @@ func (m *Manager) cleanupLocalWork(ctx context.Context, verifyRetained bool) err
 	if !valid || len(retired) == 0 {
 		return nil
 	}
-	for _, path := range retired {
+	for _, id := range retired {
+		path := filepath.Join(latest, id+".archive")
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("The retained local backup is missing or invalid")
+		}
 		if err = os.Remove(path); err != nil {
 			return err
 		}
 	}
-	return syncDirectory(latest)
+	if err = syncDirectory(latest); err != nil {
+		return err
+	}
+	return m.store.update(func(s *controlState) error {
+		s.RetiredLocalIDs = slices.DeleteFunc(s.RetiredLocalIDs, func(id string) bool { return slices.Contains(retired, id) })
+		return nil
+	})
 }

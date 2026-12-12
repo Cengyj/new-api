@@ -1,12 +1,129 @@
 # 数据库备份与恢复验证记录
 
-适用版本为合并 QuantumNous/new-api 官方 `v1.0.0-rc.52` 的 Cengyj/new-api 定制版，上游提交 `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`。下文分别记录 2026-12-03 至 12-04 的备份与恢复验收，以及 2026-12-08 的备份日志清理回归和后续稳定性复审；历史结果与本轮结果分开记录。
+适用版本为合并 QuantumNous/new-api 官方 `v1.0.0-rc.52` 的 Cengyj/new-api 定制版，上游提交 `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`。2026-12-12 的复审和验收单独记录。12 月 3 日至 4 日、12 月 8 日的历史记录保留在后面。
 
 ## 数据与验证范围
 
 在线备份包含主库和同库日志表。独立日志库及 ClickHouse 位于此次备份范围之外。执行节点完成数据库导出后释放快照，归档上传并完整读回、核对 SHA-256 后才记入每日成功额度。删除最后一个可恢复云端副本前，会重新核对持久卷上对应归档的 ID、大小和 SHA-256。
 
 配置、任务、上传意图、额度、恢复预检和已消费的授权证明保存在独立的 SQLite 控制库。主库中的系统任务记录供系统任务页展示。恢复前需要验证归档和目标库、取得绑定到本次恢复的单次授权、协调全部写入节点停写和排空，再建立本地回滚点。恢复中断后，执行器按持久化阶段决定回滚或继续开放服务。[部署与多节点配置](README.zh_CN.md)
+
+## 故障边界复审与验收（2026-12-12）
+
+工作树为 `/Users/ceng/.codex/worktrees/database-backup-rc52/new-api`，分支 `codex/database-backup-rc52`。开始时无未提交修改，HEAD、跟踪分支和远端 `origin/v1.0.0-rc.52` 均为 `ffe47d908f9d2ca19139af780a5f7822f0b08a32`，已包含 `e9cdc88e5` 后的一次加固。复核以此为起点。保留邀请返利等定制、已有调度唤醒、提交后策略和任务回执缓存、任务内清单复用、投影重试及日志清理保护。
+
+### 风险和处理顺序
+
+| 级别与判断 | 代码依据和触发条件 | 行为变化与验证依据 |
+| --- | --- | --- |
+| P0 已确认，恢复开放 | `main.go` 启动监听前未比对控制记录与集群命令。执行器重启可能沿用旧心跳，网络库回滚可能遇到成员仍在重载 | `InspectRecovery`、`CheckRecovery` 在发命令前拒绝不一致状态。重置进程就绪和心跳时间。每次覆盖、回滚都要求所有成员重新确认 `close`，SQLite 参与节点物理关闭连接。真实双进程重载失败后分别观测到两轮确认 |
+| P0 已确认，身份及重试 | `backup_coordination.go` 的成员可报告冲突存储身份，旧命令、错误重试和当前确认不易区分，底层错误可能含敏感值 | 同一存储身份只能登记一次，核对操作、代际、命令修订及缓存代际。节点可选字段 `failed_command` 只授权重试原命令，成功即清除。节点错误只保留允许公开的类别。签名、过期、跨重启重放、重复身份、确认写入失败均有专项测试 |
+| P0 已确认，预检与结果 | `restore.go` 可在预检材料落盘、任务还未成功时确认。释放失败会将未覆盖或已提交的任务显示成回滚中 | 预检 ID、备份 ID、成功任务、有效期和配置版本一并复核，消费授权时再检查。关键提交点与进度同事务写入。取消前保存失败原因。释放重试区分 `aborting`、`committed` 和 `rollback_committed`。中断后按下表恢复 |
+| P0 已确认，误轮换及对账 | `backup.go`、`inventory.go`、`reconcile.go` 遇到同 ID 不同快照、迟到对象，或自动关闭及退避期间显式重传留下的旧分片 | 上传前比对快照身份和原时间。重试前复查清点，已有对象优先完整校验。同 ID 重传先核对原意图和本地副本，再中止原键分片。拒绝未知同名分片，失败保留意图。复现时旧归档曾被删除，修复后仅中止所属分片，外部对象和原归档仍在。暂时性本地 I/O 错误不再作为归档丢失证据 |
+| P0 已确认，清理权限 | 删除已成功但记账可能失败。旧清单、异常 ETag、链接或其他任务的预检标记可能被误用 | 删除前把容量和整桶测量标为未知，持久记录待删清单。重验命名空间、清单、强 ETag 及实际 HEAD 版本，条件删除。探针只清理随机内容与版本相符的对象。拒绝过长或尾随的元数据、链接归档、标记名与目标不一致的隔离库。真实三库配合 HTTPS 故障测试 |
+| P0 已确认，控制卷与副本 | 控制库和密钥同时缺失、账本字段不全、归档改名后控制提交失败、启动清理误认文件 | 识别既有执行器锁，不自动重置损坏账本或密钥。控制库新增可选 `retired_local_ids`，仅在替换提交后记录旧副本，复核新副本和引用后再删旧文件。接管上次改名时重做目录同步。缺失、只读、损坏、切换目的地及同卷重开有回归 |
+| P1 已确认，残留及状态积累 | SQLite 在改名前被强杀留下整份文件。投影长期不可用后，每次只淘汰一条会使超限任务一直积压 | 复用持久化的随机回滚点 UUID 确定暂存文件，校验复制字节数和 SHA-256。只在对应回滚时回收私有普通文件。工作区按已知生成格式处理，未知文件和链接保留。下次追加任务时一次淘汰足够的合格旧记录，继续保护未投影、活跃、有效预检和进度记录 |
+| P1 已确认，前端 | `restore-dialog.tsx` 响应丢失时，先返回旧预检的 GET 会提前停止查询。进度页重挂载时缓存结果可能先于凭证检查显示 | 按账户和会话隔离预检查询，读取超时 30 秒。受理不明时只读轮询，间隔最长 15 秒，不重发执行请求。独立进度页重新取数通过后才显示。保留既有确认框、状态、布局与七语阶段文案 |
+| 已有保护 | 快照、磁盘预留、计数及日志 | WAL 快照、InnoDB 及备份锁能力检查、PostgreSQL 版本与工具检查、完整读回、自然日去重、关闭时无后台 R2 请求、按快照时间到期和最后一份本地校验均继续执行。清理仍固定最多 1,000 个 UUID，事务复核和返回实际删除数，保留独立系统任务历史 |
+| 覆盖不足和部署假设 | 网关排空只约束已接入的写入者，持久卷副本无法证明旧进程已停机 | 必须隔离外部写入、运维脚本、复制写入和未接入协调的旧程序。固定一个执行器、每节点独占原持久卷、独占受管前缀。失联不代表退役。禁止通过清空 `system_instances` 或跳过 `Ready` 开放恢复 |
+
+### 权威状态和故障处理
+
+| 所有者与提交点 | 取消、重试和重启规则 |
+| --- | --- |
+| 执行器持有独立 SQLite 控制库和文件锁 | 计划、配置修订、额度、证明摘要、任务与恢复记录均由控制事务提交。主库覆盖不会回退它们。保存配置取消旧任务权限，切换物理目的地仅保留旧目的地对账证据，切回后须核对原命名空间。手动备份不移动固定间隔计划，过期周期合并 |
+| 归档和 R2 | 先导出并释放快照，按额度和容量准入，到期优先、轮换够用即停。上传前持久化 ID、文件路径、目的地、尝试和预留。上传、完成响应、完整读回、额度回执、清单及本地替换可分别失败。同 ID 补记成功一次，删除不返额。三次上传尝试后先确认对象和分片，连续三次检查失败暂停自动检查，显式备份可再对账。主动刷新历史只读 |
+| 本地工作目录和最新副本 | 活跃预检、未决上传及切走的目的地、未终结恢复继续持有文件。校验和同步后才接管最新副本。单独的系统任务投影只用于展示，投影失败仅补投，终态写失败仅重试回执，禁止再次执行外部操作 |
+| 节点 `node.json` 与执行器 `members.json` | `NODE_NAME` 对应业务网关名，`BACKUP_NODE_ID` 是稳定协调身份，`StorageID` 绑定原卷。持久化成员和防重放记录后才答复。重启不继承在线证明。网络分区、陌生网关、过期成员或缺原签名密钥阻止新恢复。签名密钥或备份密钥缺失且可证主库安全时，健康业务可启动 |
+| `queued`、`draining`、`frozen` | 确认已消费证明，覆盖尚未开始。排空或生成、验证回滚点失败只取消并恢复原库。SQLite 参与者关闭后落盘失败也会重开。重启不重新覆盖。等候开放可显示 `aborting`，保留失败原因 |
+| `restoring`、`rolling_back` | 目标、回滚归档与路径在首个破坏性操作前落盘。冻结后脱离请求取消，使用本地材料。中断或校验、重载失败均保持停写，再次确认全员停写后回滚。目标改变、材料不可验证、协调命令矛盾时保持隔离并保留原卷 |
+| `committed`、`rollback_committed` | 验证和全员重载通过后先持久化决定，再发开放命令。已开放节点可写入。部分成员未确认或终态未落盘时仅重试开放和回执，不能再覆盖或回滚 |
+| `completed`、`failed` | 终态与任务回执同事务提交。回滚成功的原恢复仍为失败，结果明确标记已恢复旧库。独立进度凭证仍有效时保护对应记录，过期和无权限访问不显示旧缓存 |
+
+### 本次实测和证据
+
+在 macOS arm64 上使用 Go 1.26.10 和独立 5 GiB APFS 测试卷。系统盘首次运行触发生产磁盘预留保护，换用测试卷，未调低任何阈值。仅换卷时无外库 DSN 的跳过记录保留在 `baseline-volume.log`。补齐四个隔离实例后，基准 `baseline-three.log`、修复后 `matrix-full2.log` 和 `matrix-race-final.log` 均无跳过。以下文件名相对于本机受限证据目录 `~/.local/share/new-api-backup-review/20261212/`。外部验收程序和日志不纳入仓库。
+
+| 实测组合 | 结果和边界 |
+| --- | --- |
+| SQLite 3.50.4 WAL、MySQL 8.4.13 InnoDB、PostgreSQL 18.6 | 使用 SQLite 应用驱动、mysql 和 mysqldump 8.4.13、pg_dump / pg_restore / psql 18.7。在线并发写入、导出释放连接、归档验证、快照后写入及新表、实际恢复、一致性、序列或自增、再次写入通过。另验证日志同库判定、DDL 退让、隔离库清理和终态投影失败重启。MySQL 5.7.44 缺备份锁、PostgreSQL 17.12 服务端、18.6 配 17.12 客户端均按预期拒绝备份，未改变应用最低版本 |
+| 三库单节点与真实 Cloudflare R2 | 每组均用新随机空前缀。实际归档分别为 901,120、46,723、144,018 字节。经过生产管理器、引擎、协调器、完整读回、预检、覆盖、重载。核对快照内容、唯一键、下一 ID 为 2、证明重放拒绝和成功额度 1。对应 `r2-full-sqlite-final.log`、`r2-full-mysql-second.log`、`r2-full-postgres.log`。另见 `r2-integration-final.log` 的 49,152 字节小容量轮换与同 ID 重传，成功额度保持 2。每次清理仅限当次前缀，复查对象和分片均为 0 |
+| 本地 HTTPS S3 故障 | 真正断开分片完成请求，检查回读字节数、错误内容和 MD5。覆盖分页失败、未知占用、清单与归档条件删除、探针写成功回执丢失、重定向、TLS、连接释放。另用确定性远端夹具复现删除后控制写失败、迟到对象、自动关闭和退避期间遗留分片、同 ID 不同快照及配置切换。见 `red-manual-parts.log`、`green-manual-parts.log`、`red-manual-conflict.log` 和完整包回归 |
+| SQLite 八处真实进程中断 | 外部 Go 测试进程使用真实引擎和持久卷，测试钩子只定位中断点。Python 读取已提交阶段后发 SIGKILL，逐项确认退出 -9、同卷重启退出 0。覆盖 queued、draining、frozen、restoring、rolling_back、committed、rollback_committed，另在改名前强杀。检查实际行、唯一键、下一 ID、额度、证明及工作目录。提交后新写入保留。改名前原有 901,120 字节残留变为 0，其他文件保留。见 `crash-final.log`、`red-stage.log`、`stage-final.log` |
+| PostgreSQL 两个独立协调进程 | 真实连接、HMAC 心跳、HTTP 断网、执行器和成员分别 SIGKILL、同卷重启、冲突卷、缺密钥和缺成员文件。所有 8 次允许的写入均保留。见 `coord-process-final.log`。另以完整网关二进制执行新库、重复启动、两种原密钥缺失、成员文件缺失、控制记录与开放冲突及材料恢复，见 `full-startup-final.log`。最后的状态冲突为主动构造，单独区别于进程中断测试 |
+| PostgreSQL 18.6、真实 R2、双进程和 Redis 7.4.11 | 独立进程直接运行生产生命周期、存储、引擎、连接池和缓存。代理转发成员重载确认后断开，成员两次写入均返回 503。执行器开放后插入一行再 SIGKILL。恢复组从 `committed` 进入完成，回滚组给成员清除会话的事务注入一次失败，从 `rollback_committed` 收尾为已回滚。两组均保住开放后写入，重连后两侧再写成功，额度 1、预留 0。两端新代际均读到新值，原始 Redis 键保留。见 `redis-cluster-restore.log`、`redis-cluster-rollback-2.log`。这是双进程集成程序，不包含两套完整前端或跨机网络 |
+| 控制库与文件故障 | `real-disk-final.log` 在远端夹具完整验证后使 SQLite 连接只读，重开后同 ID 一次上传，预留由 1 变 0、成功由 0 变 1。限制实际 SQLite 页数产生 SQLITE_FULL，原文档完整。工作目录 0500 时安全失败，恢复 0700 可修复副本。另有事务触发器精确拒绝删除、投影、替换及终态回执。未做宿主盘写满或物理断电 |
+| 旧状态兼容 | 从 `ffe47d908` 的备份包写出旧格式测试卷，当前包连续重开两次，未决上传文件、有效预检、已消费证明、成功和预留额度各 1。旧 `committed` 首次只补开放，第二次不再开放，两次覆盖数均为 0。见 `legacy-seed.log`、`legacy-first.log`、`legacy-second.log`。无业务表、控制表或索引迁移，新增 JSON 字段均可缺省 |
+| Chrome 158.0.8127.109 | 生产构建、完整隔离网关、真实 SQLite 和 R2，1440×900 桌面手动备份、取消清理，390×844 触控视口完成预检、二次验证、一次恢复和进度刷新。另一浏览器上下文无法查询该进度。恢复前管理员会话返回 401，重新登录实删 2 条，仍保留进度日志、额度、归档及本地副本。见 `frontend/live-b.log`、`frontend/live-214618/results.json`。独立 HTTP 夹具另跑 6 个桌面和移动场景，包括响应丢失、延迟受理、真实 30 秒超时、权限失效和回滚等待，均只发送一次验证和执行，见 `frontend/browser-results.json` |
+
+回滚组第一次只按阶段文字断言固定序列，未考虑成员在收到第二个关闭命令前完成第一次重载重试。改为记录每轮修订号、成员错误和确认，实际观测到第 2 轮关闭、第 3 轮重载失败后重试、第 4 轮重新关闭、第 5 轮重载和第 6 轮开放。首次 MySQL 验收夹具的无长度唯一字段、浏览器脚本等待隐藏的历史按钮和两组 Redis 脚本目录重名均已修正重跑。这些失败未计作通过。
+
+### 测量与取舍
+
+固定 1,000 条任务，使用同一 SQLite 控制文档、同一机器和 Go 工具链，三次基准取中位数。原控制器分别查询任务、已受理恢复和预检，改为 `RestorePreflightStatus` 在同一已提交视图判断，活跃预检仍可命中原有轻量回执。该路径查询由每次 3 次变为 1 次。仓库调用点核查后替换了只用于该查询的旧 `RestoreTaskForPreflight` 方法和对应测试，保留旧恢复记录查询。
+
+| 成功额度记录 | 文档字节 | 原耗时 | 新耗时 | 原分配 B/op | 新分配 B/op |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 195,367 | 1.162 ms | 0.384 ms | 1,958,137 | 651,692 |
+| 10,000 | 690,367 | 4.730 ms | 1.501 ms | 7,854,897 | 2,614,026 |
+| 100,000 | 5,190,367 | 32.888 ms | 13.175 ms | 58,166,969 | 19,403,825 |
+
+见 `preflight-before.log` 和 `preflight-after.log`。本地 HTTPS 测试对 16,777,220 字节的双分片归档断开完成响应，原逻辑下载两次共 33,554,440 字节，现由统一验证阶段完整下载一次共 16,777,220 字节。仍核对大小及 SHA-256，错误内容不得记账。见 `red-readback.log` 和 `green-readback.log`。
+
+未单独量化锁等待、生产吞吐及跨机延迟。控制文档仍随账本和防重放记录增长，连续删除仍按最新清点逐项复核。没有裁剪回执、拆表、新增长期缓存、并发上传或弱化文件与目录同步。保护中的日志可能暂时超过 1,000 条，每次确认选择仍限 1,000 条。
+
+### 复核命令与限制
+
+以下命令在指定工作树执行。测试环境用独立卷作为 `TMPDIR`。真实外库必须使用可丢弃的测试库，配置 `TEST_BACKUP_MYSQL_DSN`、`TEST_BACKUP_POSTGRES_DSN`、`TEST_BACKUP_REJECT_MYSQL_DSN`、`TEST_BACKUP_REJECT_POSTGRES_DSN`、`TEST_BACKUP_OLD_PG_BIN_DIR` 和客户端路径。各组使用不同库，未记录连接串。常规及 race 测试中备份包均通过，race 有 115 个顶层测试。协调、缓冲写入、授权、工作门禁、Redis 和路由专项全部实际执行，无 SKIP 或数据竞争报告。
+
+```sh
+go test -v -count=1 ./service/databasebackup
+go test -race -count=1 -v ./service/databasebackup
+go test -race -count=1 -v ./service -run '^TestRestoreCoordinator'
+go test -race -count=1 -v ./model -run '^TestMaintenanceBufferedWritesDatabaseMatrix$'
+go test -race -count=1 -v ./controller -run '^Test(DatabaseRestoreProof|SecurityEnrollmentProofConcurrentConsumption|SecurityEnrollmentProofRequiresLiveRecordAndExactDeadline|SecurityEnrollmentProofIsBurnedAfterBusinessFailure|SecurityEnrollmentProofStorageErrorsFailClosed)'
+go test -race -count=1 -v ./common ./router -run 'TestWorkGate|TestRedisRestoreNamespace|TestAccessTokenRouteRulesCoverEveryDashboardRoute|TestRestoreProgressKeepsIndependentAuthorizationAndNoStoreDuringStartup'
+go vet . ./service/databasebackup ./service ./model ./common ./router ./controller
+go build -o "$E/new-api-review" .
+git diff --check
+```
+
+`E` 指向上文的受限证据目录。以下列出本次外部测试的入口，依赖本轮临时卷、专用容器和隔离配置。不要直接对现有实例或归档运行。旧代码和强杀定位使用 Go overlay，源码不包含这些钩子。
+
+```sh
+go test -count=1 -v -overlay="$E/real-disk.json" ./service/databasebackup -run '^Test(ReadonlyAfterVerifiedCloud|SQLiteFullAndDirectoryFailure)$'
+LEGACY_SEED=yes go test -count=1 -v -overlay="$E/legacy-old.json" ./service/databasebackup -run '^TestLegacyReviewVolume$'
+go test -count=1 -v -overlay="$E/legacy-current.json" ./service/databasebackup -run '^TestLegacyReviewVolume$'
+go test -c -overlay="$E/crash-overlay.json" -o "$E/process.test" ./service/databasebackup
+python3 "$E/run-crash.py"
+go test -c -overlay="$E/stage-final.json" -o "$E/stage.test" ./service/databasebackup
+python3 "$E/run-stage.py"
+python3 "$E/coord-process.py"
+python3 "$E/full-startup.py"
+go test -count=3 -run '^$' -overlay="$E/preflight-$phase.json" -bench '^BenchmarkPreflightLookup$' -benchtime=400ms -benchmem ./service/databasebackup
+go run "$E/r2-integration.go"
+R2_FIXTURE_ENGINE="$engine" "$E/r2-full"
+REVIEW_REDIS=yes "$E/r2-cluster"
+REVIEW_REDIS=yes REVIEW_ROLLBACK=yes "$E/r2-cluster"
+"$E/ui-gateway"
+```
+
+`phase` 分别为 `before` 和 `after`，`engine` 分别为 `sqlite`、`mysql`、`postgres`。前端使用 Bun 1.4.3 和 Vitest 5.0.4。在 `web/` 执行，7 个测试文件的 182 项通过，1,547 个文件、2 个项目类型检查通过，定向 lint、格式及生产构建通过。七语同步缺键和多余键均为 0。全站未翻译报告仍有日语 4、俄语 5、简中 3 条，当前改动复用已有翻译。项目格式脚本曾额外处理无关文件，已核对并撤销它产生的无关差异，最终前端仅 5 个文件。
+
+```sh
+bun --bun run test src/features/system-settings/database-backup src/features/system-info
+bun --bun run typecheck
+bun --bun run oxlint -c .oxlintrc.json src/features/system-info/constants.ts src/features/system-settings/database-backup/__tests__/restore.test.tsx src/features/system-settings/database-backup/api.ts src/features/system-settings/database-backup/restore-dialog.tsx src/features/system-settings/database-backup/restore-status.tsx
+bun --bun run oxfmt --check src/features/system-info/constants.ts src/features/system-settings/database-backup/__tests__/restore.test.tsx src/features/system-settings/database-backup/api.ts src/features/system-settings/database-backup/restore-dialog.tsx src/features/system-settings/database-backup/restore-status.tsx
+bun --bun run i18n:sync
+bun --bun run build
+```
+
+**授权和凭据。** 参照 [OWASP ASVS 5.0.0](https://owasp.org/www-project-application-security-verification-standard/) 的 V7.2.1、V7.2.3、V7.4.1、V7.5.3、V8.2.1、V8.2.2、V8.3.1 至 V8.3.3，以及 [Authentication](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)、[Session Management](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)、[Transaction Authorization](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html)、[MFA](https://cheatsheetseries.owasp.org/cheatsheets/Multifactor_Authentication_Cheat_Sheet.html)、[CSRF](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html) 和 [Key Management](https://cheatsheetseries.owasp.org/cheatsheets/Key_Management_Cheat_Sheet.html)。保留服务端超级管理员和 session-only 检查、绑定备份及目标的单次授权、独立的限任务进度凭证和节点签名。验证降权、失效、过期、重放、并发消费与恢复后会话撤销。没有重新审计全部认证机制、第三方凭据权限或全部 CSRF 场景，不作全量合规声明。
+
+**未覆盖。** 本轮没有重跑 PostgreSQL 18.0 或 19、独立 ClickHouse、每种引擎的全部多节点中断组合、真实大规模分片和 10 GiB 轮换、所有 R2 管辖区、自然跨日与长期生产压测。时区和 DST 使用指定时刻。不能从一次验收推断长期零泄漏。跨主机应使用受验证 HTTPS，禁止复制同一协调卷给并行写入者。节点离线时需先确认停机和隔离，本轮未退役任何现有节点。
+
+**交付状态。** 本轮源码和验证记录通过 [Cengyj/new-api 的 v1.0.0-rc.52 分支](https://github.com/Cengyj/new-api/tree/v1.0.0-rc.52) 交付。原 Downloads 工作区状态、二进制差异和未跟踪文件内容的摘要均与开始时一致。原有 3190 预览仍是 PostgreSQL 配置，状态接口返回 `v1.0.0-rc.52-referral-f20f7d1a`，未替换、重启或改写该环境。浏览器使用另外启动的隔离网关。本轮未升级上游，未发布镜像，未部署生产。
 
 ## 备份与恢复实测（2026-12-03 至 12-04）
 
@@ -54,7 +171,7 @@ bun run build
 
 本轮日志清理验收使用隔离数据，验证范围为本地持久化、权限、系统任务投影和页面交互。此前的远端端到端验收对应上表所列构建。本轮交付记录限于源码与本地预览，镜像发布和生产部署另行记录。
 
-## 稳定性复审与修复（2026-12-08，本轮）
+## 稳定性复审与修复（2026-12-08，历史）
 
 本轮在 `/Users/ceng/.codex/worktrees/database-backup-rc52/new-api` 继续，分支为 `codex/database-backup-rc52`。开始时 HEAD 和 `origin/v1.0.0-rc.52` 均为 `e9cdc88e5db6be4c39f196dc857644aa18cac9e1`；重新查询远端该分支也返回同一提交，未使用 main 作为目标。起始已有 19 个文件、567 行增加/48 行删除的未提交修改，已保留并保存独立起始补丁。它们包含启动故障隔离、同库日志连接门禁、控制库缺失检查、跨目的地额度预留及若干尚未通过的回归，不全部归为本轮成果。原 Downloads 工作区未编辑。
 

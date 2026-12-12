@@ -2,7 +2,9 @@ package databasebackup
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/url"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
+	"github.com/google/uuid"
 )
 
 func exportSQLite(ctx context.Context, path string, info DatabaseInfo) (ArchiveInfo, error) {
@@ -105,11 +108,38 @@ func verifySQLiteDatabase(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func restoreSQLite(ctx context.Context, path string, info DatabaseInfo, size int64) (resultErr error) {
+// The manager generates this UUID locally and persists it with the verified
+// rollback point before starting the overwrite. It never comes from R2.
+type sqliteStageKey struct{}
+
+func restoreSQLite(ctx context.Context, path string, info DatabaseInfo, manifest Manifest) (resultErr error) {
 	if filepath.Clean(path) == filepath.Clean(info.Name) {
 		return errors.New("The SQLite restore source must differ from the live database")
 	}
-	if err := checkDatabaseDiskSpace(info.Name, size); err != nil {
+	var stagePath string
+	if owner, _ := ctx.Value(sqliteStageKey{}).(string); owner != "" {
+		id, err := uuid.Parse(owner)
+		if err != nil || id.Version() != 4 || id.Variant() != uuid.RFC4122 || id.String() != owner {
+			return errors.New("Restore recovery record is missing")
+		}
+		stagePath = filepath.Join(filepath.Dir(info.Name), ".newapi-restore-"+owner)
+		if stagePath == filepath.Clean(info.Name) || stagePath == filepath.Clean(path) {
+			return errors.New("The SQLite restore source must differ from the live database")
+		}
+		// Only rollback can encounter the interrupted copy. Reclaim its
+		// space before budgeting the replacement, without a directory sweep.
+		if manifest.ID == owner {
+			stat, err := os.Lstat(stagePath)
+			if err == nil {
+				if !stat.Mode().IsRegular() || stat.Mode().Perm()&0077 != 0 || os.Remove(stagePath) != nil {
+					return errors.New("A SQLite restore file could not be created on the database volume")
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return errors.New("The SQLite restore file could not be persisted")
+			}
+		}
+	}
+	if err := checkDatabaseDiskSpace(info.Name, manifest.Size); err != nil {
 		return err
 	}
 	source, err := os.Open(path)
@@ -117,17 +147,27 @@ func restoreSQLite(ctx context.Context, path string, info DatabaseInfo, size int
 		return errors.New("The SQLite archive could not be opened")
 	}
 	defer source.Close()
-	temporary, err := os.CreateTemp(filepath.Dir(info.Name), ".newapi-restore-")
+	var temporary *os.File
+	if stagePath != "" {
+		temporary, err = os.OpenFile(stagePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	} else {
+		temporary, err = os.CreateTemp(filepath.Dir(info.Name), ".newapi-restore-")
+	}
 	if err != nil {
 		return errors.New("A SQLite restore file could not be created on the database volume")
 	}
 	defer os.Remove(temporary.Name())
-	if _, err = io.Copy(&exportFileWriter{file: temporary}, source); err == nil {
+	digest := sha256.New()
+	written, err := io.Copy(io.MultiWriter(&exportFileWriter{file: temporary}, digest), io.LimitReader(source, manifest.Size+1))
+	if err == nil {
 		err = temporary.Sync()
 	}
 	closeErr := temporary.Close()
 	if err != nil || closeErr != nil {
 		return errors.New("The SQLite restore file could not be persisted")
+	}
+	if written != manifest.Size || hex.EncodeToString(digest.Sum(nil)) != manifest.SHA256 {
+		return errors.New("The backup archive size or SHA-256 does not match")
 	}
 	if err = verifySQLiteFile(ctx, temporary.Name()); err != nil {
 		return err

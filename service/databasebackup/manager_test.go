@@ -79,12 +79,17 @@ func (e *backupTestEngine) VerifyPostRestore(context.Context) error { return nil
 type backupTestLifecycle struct {
 	frozen, resumed, reloaded int
 	reloadFailures            int
+	drainFailure              bool
+	resumeFailure             bool
 	useGate                   bool
 }
 
 func (*backupTestLifecycle) Ready(context.Context) error { return nil }
 func (l *backupTestLifecycle) Freeze(ctx context.Context, _ string) error {
 	l.frozen++
+	if l.drainFailure {
+		return errors.New("Injected drain failure")
+	}
 	if !l.useGate {
 		return nil
 	}
@@ -106,6 +111,9 @@ func (l *backupTestLifecycle) Reload(context.Context, string) error {
 }
 func (l *backupTestLifecycle) Resume(context.Context, string) error {
 	l.resumed++
+	if l.resumeFailure {
+		return context.DeadlineExceeded
+	}
 	if l.useGate {
 		return common.BusinessWork.Resume(common.BusinessWork.Status().Epoch)
 	}
@@ -787,6 +795,8 @@ func TestR2MultipartUsesContentMD5AndVerifiesArchiveByReadback(t *testing.T) {
 	var parts []completedPart
 	var completed bool
 	var corrupt atomic.Bool
+	var dropCompletion atomic.Bool
+	var reads, readBytes atomic.Int64
 	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -849,6 +859,13 @@ func TestR2MultipartUsesContentMD5AndVerifiesArchiveByReadback(t *testing.T) {
 			assert.NoError(t, xml.Unmarshal(body, &completion))
 			assert.Equal(t, parts, completion.Parts)
 			completed = true
+			if dropCompletion.Load() {
+				conn, _, err := writer.(http.Hijacker).Hijack()
+				if assert.NoError(t, err) {
+					_ = conn.Close()
+				}
+				return
+			}
 			_, _ = io.WriteString(writer, "<CompleteMultipartUploadResult><ETag>multipart-etag-is-not-a-sha256</ETag></CompleteMultipartUploadResult>")
 		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, ".archive"):
 			assert.True(t, completed)
@@ -859,6 +876,8 @@ func TestR2MultipartUsesContentMD5AndVerifiesArchiveByReadback(t *testing.T) {
 			}
 			writer.Header().Set("Content-Type", "application/octet-stream")
 			writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			reads.Add(1)
+			readBytes.Add(int64(len(body)))
 			_, _ = writer.Write(body)
 		default:
 			writer.WriteHeader(http.StatusNotFound)
@@ -883,6 +902,31 @@ func TestR2MultipartUsesContentMD5AndVerifiesArchiveByReadback(t *testing.T) {
 	require.NoError(t, r.Verify(context.Background(), manifest))
 	corrupt.Store(true)
 	require.ErrorIs(t, r.Verify(context.Background(), manifest), ErrBackupChecksum, "a successful multipart ETag must not make corrupted bytes pass verification")
+	mu.Lock()
+	parts, completed = nil, false
+	uploaded.Reset()
+	mu.Unlock()
+	corrupt.Store(false)
+	dropCompletion.Store(true)
+	reads.Store(0)
+	readBytes.Store(0)
+	manifest.ID = uuid.NewString()
+	manager, _, _ := newBackupManagerFixture(t)
+	task, err := manager.Enqueue(t.Context(), TaskBackup, "")
+	require.NoError(t, err)
+	require.NoError(t, manager.uploadAndVerify(t.Context(), r, task.ID, &manifest, path))
+	require.Positive(t, manifest.VerifiedAt)
+	t.Logf("lost completion archive GETs=%d bytes=%d", reads.Load(), readBytes.Load())
+	assert.EqualValues(t, 1, reads.Load())
+	assert.Equal(t, manifest.Size, readBytes.Load())
+	mu.Lock()
+	parts, completed = nil, false
+	uploaded.Reset()
+	mu.Unlock()
+	corrupt.Store(true)
+	manifest.ID, manifest.VerifiedAt = uuid.NewString(), 0
+	require.Error(t, manager.uploadAndVerify(t.Context(), r, task.ID, &manifest, path))
+	assert.Zero(t, manifest.VerifiedAt)
 }
 
 func TestR2FailureDiagnosticsExposeOnlySafeOperationStatusAndCode(t *testing.T) {
@@ -941,6 +985,119 @@ func TestR2FailureDiagnosticsExposeOnlySafeOperationStatusAndCode(t *testing.T) 
 				assert.NotContains(t, err.Error(), secret)
 				assert.NotContains(t, string(encoded), secret)
 			}
+		})
+	}
+}
+
+func TestLocalReuploadConflictsCannotRotateOrChangeSnapshot(t *testing.T) {
+	for _, conflict := range []string{"changed snapshot", "unverified archive", "changed orphan", "unknown multipart"} {
+		t.Run(conflict, func(t *testing.T) {
+			m, _, cloud := newBackupManagerFixture(t)
+			local := addCloudFixture(cloud, "local", time.Now().Unix()-300)
+			path := filepath.Join(m.store.Dir, "work", local.ID+".archive")
+			require.NoError(t, os.WriteFile(path, cloud.content[local.ID], 0600))
+			retainFixture(t, m, path, local)
+			addCloudFixture(cloud, "old", local.SnapshotAt-200)
+			other := local
+			if conflict == "unverified archive" {
+				other.VerifiedAt = 0
+			} else {
+				other.SnapshotAt++
+			}
+			cloud.objects[local.ID] = other
+			if conflict == "changed orphan" {
+				delete(cloud.content, local.ID)
+			}
+			if conflict == "unknown multipart" {
+				cfg, err := fixtureConfig(m)
+				require.NoError(t, err)
+				delete(cloud.content, local.ID)
+				delete(cloud.objects, local.ID)
+				cloud.multipart = []multipartObject{{Key: cfg.Prefix + "/archives/" + local.ID + ".archive", ID: "unknown", Size: 1}}
+			}
+			require.NoError(t, m.store.update(func(s *controlState) error {
+				s.Config.CapacityBytes = local.Size + 3
+				return nil
+			}))
+			task, err := m.Enqueue(t.Context(), TaskLocalReupload, "")
+			require.NoError(t, err)
+			m.runNext(t.Context())
+			task, err = m.Task(task.ID)
+			require.NoError(t, err)
+			assert.Equal(t, "failed", task.Status)
+			assert.Equal(t, errRemoteChanged.Error(), task.Error)
+			assert.Empty(t, cloud.removed)
+			assert.Empty(t, cloud.aborted)
+			assert.Zero(t, cloud.uploads)
+			s, err := m.store.read()
+			require.NoError(t, err)
+			assert.Empty(t, s.SuccessfulUploads)
+			assert.Equal(t, local, s.Local.Manifest)
+			require.NoError(t, verifyLocal(t.Context(), s.Local.Path, local))
+		})
+	}
+}
+
+func TestLocalReuploadReclaimsInterruptedPartsBeforeRotation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		fail    bool
+	}{
+		{"manual only", false, false},
+		{"during retry backoff", true, false},
+		{"abort denied", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, cloud := newBackupManagerFixture(t)
+			now := time.Now().Unix()
+			old := addCloudFixture(cloud, "old", now-100)
+			local := addCloudFixture(cloud, "latest", now-10)
+			path := filepath.Join(m.store.Dir, "work", local.ID+".archive")
+			require.NoError(t, os.WriteFile(path, cloud.content[local.ID], 0600))
+			retainFixture(t, m, path, local)
+			path = filepath.Join(m.store.Dir, "work", uuid.NewString()+".reupload")
+			require.NoError(t, os.WriteFile(path, cloud.content[local.ID], 0600))
+			local.VerifiedAt, local.UploadedAt = 0, 0
+			cloud.objects[local.ID] = local
+			delete(cloud.content, local.ID)
+			cfg, err := fixtureConfig(m)
+			require.NoError(t, err)
+			other := multipartObject{Key: cfg.Prefix + "/archives/other.archive", ID: "foreign", Size: 1}
+			cloud.multipart = []multipartObject{other, {Key: cfg.Prefix + "/archives/" + local.ID + ".archive", ID: "interrupted", Size: 2}}
+			cloud.abortError = tc.fail
+			intent := uploadIntent{Manifest: local, Path: path, AccountID: cfg.AccountID, Bucket: cfg.Bucket, Prefix: cfg.Prefix, ReservedAt: now, Attempts: 1, RetryAt: now + 3600}
+			require.NoError(t, m.store.update(func(s *controlState) error {
+				s.Config.Enabled, s.Config.DailyLimit = tc.enabled, 1
+				s.Config.CapacityBytes = old.Size + local.Size + other.Size
+				s.Uploads[local.ID] = intent
+				return nil
+			}))
+			task, err := m.Enqueue(t.Context(), TaskLocalReupload, "")
+			require.NoError(t, err)
+			m.runNext(t.Context())
+			task, err = m.Task(task.ID)
+			require.NoError(t, err)
+			s, err := m.store.read()
+			require.NoError(t, err)
+			assert.Empty(t, cloud.removed)
+			assert.Contains(t, cloud.content, old.ID)
+			require.NoError(t, verifyLocal(t.Context(), s.Local.Path, local))
+			if tc.fail {
+				assert.Equal(t, "failed", task.Status)
+				assert.Zero(t, cloud.uploads)
+				assert.Equal(t, intent, s.Uploads[local.ID])
+				assert.Empty(t, s.SuccessfulUploads)
+				assert.FileExists(t, path)
+				return
+			}
+			assert.Equal(t, "succeeded", task.Status, task.Error)
+			assert.Equal(t, []string{"interrupted"}, cloud.aborted)
+			assert.Equal(t, []multipartObject{other}, cloud.multipart)
+			assert.Equal(t, 1, cloud.uploads)
+			assert.Empty(t, s.Uploads)
+			assert.Len(t, s.SuccessfulUploads, 1)
+			assert.NoFileExists(t, path)
 		})
 	}
 }
@@ -2180,22 +2337,28 @@ func TestBackupLogLimitProtectsRestoreReceiptsAndBoundsEachSelection(t *testing.
 	require.NoError(t, m.store.update(func(s *controlState) error {
 		s.Preflights[protected.ID] = savedPreflight{Preflight: Preflight{ID: protected.ID, ExpiresAt: time.Now().Add(time.Hour).Unix()}, Revision: s.Config.Revision}
 		s.Tasks = append([]Task{protected, awaitingProjection}, history...)
-		appendTask(s, TaskInventory, "")
 		return nil
 	}))
-	_, err := m.Task(history[0].ID)
-	assert.ErrorIs(t, err, errBackupTaskNotFound)
 	status, err := m.Status(t.Context())
 	require.NoError(t, err)
 	require.Len(t, status.ClearableTaskIDs, taskLogLimit)
 	assert.Equal(t, history[len(history)-1].ID, status.ClearableTaskIDs[0])
 	assert.Equal(t, history[2].ID, status.ClearableTaskIDs[taskLogLimit-1])
+	require.NoError(t, m.store.update(func(s *controlState) error {
+		appendTask(s, TaskInventory, "")
+		return nil
+	}))
+	after, err := m.Status(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, after.Tasks, taskLogLimit, "after a projection outage the excess must drain while protected tasks stay")
+	_, err = m.Task(history[0].ID)
+	assert.ErrorIs(t, err, errBackupTaskNotFound)
 	count, err := m.ClearTaskLogs(status.ClearableTaskIDs)
 	require.NoError(t, err)
-	assert.Equal(t, taskLogLimit, count)
+	assert.Equal(t, taskLogLimit-3, count)
 	status, err = m.Status(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, []string{history[1].ID}, status.ClearableTaskIDs)
+	assert.Empty(t, status.ClearableTaskIDs)
 	_, err = m.Task(protected.ID)
 	assert.NoError(t, err)
 	_, err = m.Task(awaitingProjection.ID)
@@ -2963,6 +3126,41 @@ func TestCleanupRecordsPartialDeletionAndRetriesOnlyOwnedManifest(t *testing.T) 
 	}
 }
 
+func TestDeletionReceiptFailureInvalidatesUsageUntilRestartInventory(t *testing.T) {
+	m, _, cloud := newBackupManagerFixture(t)
+	item := addCloudFixture(cloud, "old", time.Now().Unix()-100)
+	cfg, err := fixtureConfig(m)
+	require.NoError(t, err)
+	task, err := m.Enqueue(t.Context(), TaskInventory, "")
+	require.NoError(t, err)
+	inv, err := m.inventory(t.Context(), cloud, task.ID, cfg)
+	require.NoError(t, err)
+	cloud.afterDelete = func() {
+		require.NoError(t, m.store.db.Exec("CREATE TRIGGER refuse_delete_receipt BEFORE UPDATE ON control_documents BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error)
+	}
+	deleted, err := m.deleteBackup(t.Context(), cloud, inv.Backups[0], inv, cfg, false)
+	require.Error(t, err)
+	require.True(t, deleted.ArchiveDeleted && deleted.ManifestDeleted)
+	require.NoError(t, m.store.db.Exec("DROP TRIGGER refuse_delete_receipt").Error)
+	dir := m.store.Dir
+	require.NoError(t, m.store.Close())
+	m.store, err = OpenStore(dir)
+	require.NoError(t, err)
+	state, err := m.store.read()
+	require.NoError(t, err)
+	assert.False(t, state.CapacityKnown)
+	assert.Contains(t, state.PendingManifestDeletes, item.ID)
+	require.NoError(t, m.Recover(t.Context()))
+	m.runNext(t.Context())
+	state, err = m.store.read()
+	require.NoError(t, err)
+	assert.True(t, state.CapacityKnown)
+	assert.Zero(t, state.UsedBytes)
+	assert.Empty(t, state.PendingManifestDeletes)
+	assert.Equal(t, []string{item.ID}, cloud.removed)
+	require.NoError(t, verifyLocal(t.Context(), state.Local.Path, item))
+}
+
 func TestDisabledDuringLastCopyDownloadStopsDeletion(t *testing.T) {
 	m, _, remote := newBackupManagerFixture(t)
 	old := addCloudFixture(remote, "old", time.Now().Unix()-8*86400)
@@ -3135,6 +3333,56 @@ func TestRestoreOnlineFailureReleasesRecordAndCommittedRestartKeepsSuccess(t *te
 	}
 }
 
+func TestRestoreReleaseRetriesKeepOutcomeAndNeverRepeatReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		phase, outcome, failure string
+		replacements            int
+	}{
+		{"aborting", "failed", "Injected drain failure", 0},
+		{"committed", "succeeded", "", 1},
+		{"rollback_committed", "failed", "Injected restore failure", 2},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			m, engine, cloud := newBackupManagerFixture(t)
+			lifecycle := m.lifecycle.(*backupTestLifecycle)
+			lifecycle.drainFailure, lifecycle.resumeFailure = tc.phase == "aborting", true
+			engine.restoreError = tc.phase == "rollback_committed"
+			require.NoError(t, m.store.update(func(s *controlState) error { s.Config.Enabled = false; return nil }))
+			manifest := addCloudFixture(cloud, "snapshot", time.Now().Unix()-100)
+			preflight, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
+			require.NoError(t, err)
+			m.runNext(t.Context())
+			task, token, err := m.BeginRestore(t.Context(), preflight.ID, "release-proof")
+			require.NoError(t, err)
+			requests := cloud.calls
+			m.runNext(t.Context())
+			dir := m.store.Dir
+			for range 2 {
+				status, err := m.RestoreStatus(task.ID, token)
+				require.NoError(t, err)
+				assert.Equal(t, "running", status.Status)
+				assert.Equal(t, tc.phase, status.Phase)
+				assert.Equal(t, tc.replacements, engine.restores)
+				require.NoError(t, m.store.Close())
+				m.store, err = OpenStore(dir)
+				require.NoError(t, err)
+				require.NoError(t, m.Recover(t.Context()))
+			}
+			lifecycle.resumeFailure = false
+			m.runNext(t.Context())
+			status, err := m.RestoreStatus(task.ID, token)
+			require.NoError(t, err)
+			assert.Equal(t, tc.outcome, status.Status)
+			assert.Equal(t, tc.failure, status.Error)
+			assert.Equal(t, tc.replacements, engine.restores)
+			assert.Equal(t, requests, cloud.calls)
+			if tc.phase == "rollback_committed" {
+				assert.Equal(t, "The previous database was recovered", status.Result)
+			}
+		})
+	}
+}
+
 func TestResumeRetryPreservesNewlyQueuedManualTasks(t *testing.T) {
 	m, engine, remote := newBackupManagerFixture(t)
 	require.NoError(t, m.store.update(func(state *controlState) error {
@@ -3186,6 +3434,77 @@ func TestPendingUploadReconciliationSharesDailyQuota(t *testing.T) {
 	for _, intent := range state.Uploads {
 		assert.Greater(t, intent.RetryAt, time.Now().Unix())
 	}
+}
+
+func TestRetryRechecksLateCompletionAndPreservesUnreadableStaging(t *testing.T) {
+	for _, change := range []string{"completion", "unreadable"} {
+		t.Run(change, func(t *testing.T) {
+			m, _, cloud := newBackupManagerFixture(t)
+			item := addCloudFixture(cloud, "pending", time.Now().Unix())
+			delete(cloud.content, item.ID)
+			item.UploadedAt, item.VerifiedAt = 0, 0
+			cloud.objects[item.ID] = item
+			path := filepath.Join(m.store.Dir, "work", item.ID+".archive")
+			require.NoError(t, os.WriteFile(path, []byte("pending"), 0600))
+			require.NoError(t, m.store.update(func(s *controlState) error {
+				s.Uploads[item.ID] = uploadIntent{Manifest: item, AccountID: s.Config.AccountID, Bucket: s.Config.Bucket, Prefix: s.Config.Prefix, Path: path, Attempts: 1, ReservedAt: time.Now().Unix()}
+				cloud.multipart = []multipartObject{{ID: "owned", Key: s.Config.Prefix + "/archives/" + item.ID + ".archive", Size: 1}}
+				return nil
+			}))
+			if change == "completion" {
+				cloud.afterList = func() {
+					cloud.afterList = nil
+					cloud.content[item.ID] = []byte("pending")
+				}
+			} else {
+				require.NoError(t, os.Rename(path, path+".saved"))
+				require.NoError(t, os.Mkdir(path, 0700))
+			}
+			m.runNext(t.Context())
+			s, err := m.store.read()
+			require.NoError(t, err)
+			assert.Zero(t, cloud.uploads)
+			if change == "unreadable" {
+				require.Contains(t, s.Uploads, item.ID)
+				assert.Equal(t, 1, s.reservedUploads("", time.Now()))
+				assert.Empty(t, cloud.aborted)
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Rename(path+".saved", path))
+				require.NoError(t, m.store.update(func(s *controlState) error {
+					s.UploadCheckAfter = 0
+					return nil
+				}))
+				m.runNext(t.Context())
+				s, err = m.store.read()
+				require.NoError(t, err)
+				assert.Equal(t, 1, cloud.uploads)
+			}
+			assert.Empty(t, s.Uploads)
+			require.NotNil(t, s.Local)
+			require.NoError(t, verifyLocal(t.Context(), s.Local.Path, item))
+			assert.Equal(t, 1, dailyUsed(s, time.Now()))
+		})
+	}
+}
+
+func TestLastCloudCopyCannotBeDeletedAgainstASymlink(t *testing.T) {
+	m, _, cloud := newBackupManagerFixture(t)
+	item := addCloudFixture(cloud, "old", time.Now().Add(-48*time.Hour).Unix())
+	path := filepath.Join(m.store.Dir, "work", item.ID+".archive")
+	require.NoError(t, os.WriteFile(path, cloud.content[item.ID], 0600))
+	retainFixture(t, m, path, item)
+	s, err := m.store.read()
+	require.NoError(t, err)
+	require.NoError(t, os.Rename(s.Local.Path, path))
+	require.NoError(t, os.Symlink(path, s.Local.Path))
+	require.NoError(t, m.store.update(func(s *controlState) error {
+		days := 1
+		s.Config.RetentionDays, s.Cleanup.NextRunAt = &days, 1
+		return nil
+	}))
+	m.runNext(t.Context())
+	assert.Empty(t, cloud.removed)
+	assert.Contains(t, cloud.content, item.ID)
 }
 
 func TestMissingUploadReleasesOnlyOwnedPartsAndTemporaryArchive(t *testing.T) {
@@ -3516,6 +3835,72 @@ func TestSaveConfigReturnsOnlySecretPresenceAndPreservesExistingCredential(t *te
 	stored, err := fixtureConfig(m)
 	require.NoError(t, err)
 	assert.Equal(t, "new-test-secret", stored.SecretAccessKey)
+}
+
+func TestLocalCleanupRequiresOwnershipAndKeepsDetachedPromotion(t *testing.T) {
+	m, _, remote := newBackupManagerFixture(t)
+	control := m.store.Dir
+	work, latest := filepath.Join(control, "work"), filepath.Join(control, "latest")
+	first := addCloudFixture(remote, "previous", time.Now().Unix()-200)
+	staging := filepath.Join(work, first.ID+".archive")
+	require.NoError(t, os.WriteFile(staging, remote.content[first.ID], 0600))
+	retainFixture(t, m, staging, first)
+
+	// Rename succeeded, but the independent control transaction was rejected.
+	second := addCloudFixture(remote, "new copy", time.Now().Unix()-100)
+	staging = filepath.Join(work, second.ID+".archive")
+	require.NoError(t, os.WriteFile(staging, remote.content[second.ID], 0600))
+	config, err := fixtureConfig(m)
+	require.NoError(t, err)
+	require.NoError(t, m.store.update(func(s *controlState) error {
+		s.Uploads[second.ID] = uploadIntent{Manifest: second, Bucket: config.Bucket, Prefix: config.Prefix, AccountID: config.AccountID, Path: staging}
+		return nil
+	}))
+	require.NoError(t, m.store.db.Exec("CREATE TRIGGER reject_promotion BEFORE UPDATE ON control_documents BEGIN SELECT RAISE(ABORT, 'disk failure'); END").Error)
+	require.Error(t, m.promoteLocal(t.Context(), staging, second, config))
+	require.NoError(t, m.store.db.Exec("DROP TRIGGER reject_promotion").Error)
+	promoted := filepath.Join(latest, second.ID+".archive")
+	require.NoError(t, verifyLocal(t.Context(), promoted, second))
+	original := config
+	config.Prefix += "/next"
+	config.Enabled = false
+	config, err = m.SaveConfig(ConfigInput{Config: config})
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(work, "external"), 0700))
+	other := []string{filepath.Join(work, "external", "keep"), filepath.Join(work, "unrelated.archive"), filepath.Join(latest, uuid.NewString()+".archive")}
+	for _, path := range other {
+		require.NoError(t, os.WriteFile(path, []byte("other"), 0600))
+	}
+	link := filepath.Join(work, uuid.NewString()+".restore")
+	require.NoError(t, os.Symlink(filepath.Join(work, "missing"), link))
+	t.Setenv("SQL_DSN", "test:unused@tcp(127.0.0.1:3306)/test")
+	credentials, cleanup, err := mysqlClientFile(work, DatabaseInfo{Name: "test"})
+	require.NoError(t, err)
+	defer cleanup()
+	require.NoError(t, m.store.Close())
+	m.store, err = OpenStore(control)
+	require.NoError(t, err)
+	require.NoError(t, m.Recover(t.Context()))
+	for _, path := range other {
+		assert.FileExists(t, path)
+	}
+	_, err = os.Readlink(link)
+	assert.NoError(t, err)
+	assert.NoFileExists(t, credentials)
+	require.NoError(t, verifyLocal(t.Context(), promoted, second))
+	require.NoError(t, verifyLocal(t.Context(), filepath.Join(latest, first.ID+".archive"), first))
+	original.Revision = config.Revision
+	_, err = m.SaveConfig(ConfigInput{Config: original})
+	require.NoError(t, err)
+	m.runNext(t.Context())
+	s, err := m.store.read()
+	require.NoError(t, err)
+	require.NotNil(t, s.Local)
+	assert.Equal(t, second.ID, s.Local.ID)
+	assert.Empty(t, s.Uploads)
+	assert.Zero(t, remote.downloads)
+	assert.Zero(t, remote.uploads)
+	assert.NoFileExists(t, filepath.Join(latest, first.ID+".archive"))
 }
 
 func TestLocalUpdateFailureKeepsPriorCopyAndReconcilesAfterReopen(t *testing.T) {
@@ -4150,7 +4535,7 @@ func TestReconciliationKeepsIntentWhenRemoteIdentityChangesBetweenTasks(t *testi
 }
 
 func TestExistingBackupVolumeCannotInitializeEmptyControlState(t *testing.T) {
-	for _, damage := range []string{"missing database", "missing row", "empty document", "missing recovery field", "orphaned rollback"} {
+	for _, damage := range []string{"missing database", "missing row", "empty document", "missing recovery field", "orphaned rollback", "missing database and key"} {
 		t.Run(damage, func(t *testing.T) {
 			dir := t.TempDir()
 			s, err := OpenStore(dir)
@@ -4181,6 +4566,11 @@ func TestExistingBackupVolumeCannotInitializeEmptyControlState(t *testing.T) {
 			if damage == "orphaned rollback" {
 				require.NoError(t, os.Remove(key))
 			}
+			if damage == "missing database and key" {
+				require.NoError(t, os.Remove(db))
+				require.NoError(t, os.Remove(key))
+				require.NoError(t, os.Remove(proof))
+			}
 			required, err := InspectRecoveryRequired(dir)
 			assert.Error(t, err)
 			assert.True(t, required)
@@ -4189,6 +4579,11 @@ func TestExistingBackupVolumeCannotInitializeEmptyControlState(t *testing.T) {
 				require.NoError(t, reopened.Close())
 			}
 			require.Error(t, err)
+			if damage == "missing database and key" {
+				assert.NoFileExists(t, db)
+				assert.NoFileExists(t, key)
+				return
+			}
 			data, err := os.ReadFile(proof)
 			require.NoError(t, err)
 			assert.Equal(t, "rollback evidence", string(data))
@@ -4202,8 +4597,50 @@ func TestExistingBackupVolumeCannotInitializeEmptyControlState(t *testing.T) {
 	}
 }
 
+func TestDamagedControlStateCannotResetReceiptsOrEnableAnInvalidSchedule(t *testing.T) {
+	for _, damage := range []string{"successful_uploads", "uploads", "consumed_proofs", "preflights", "interval", "key link", "public key"} {
+		t.Run(damage, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := OpenStore(dir)
+			require.NoError(t, err)
+			key := filepath.Join(dir, "control", "credential.key")
+			var doc controlDocument
+			require.NoError(t, store.db.First(&doc, 1).Error)
+			switch damage {
+			case "key link":
+				require.NoError(t, os.Rename(key, key+".original"))
+				require.NoError(t, os.Symlink(key+".original", key))
+			case "public key":
+				require.NoError(t, os.Chmod(key, 0644))
+			case "interval":
+				require.NoError(t, store.update(func(s *controlState) error {
+					s.Config.Enabled, s.Config.ScheduleEnabled = true, true
+					s.Config.IntervalSeconds, s.NextBackupAt = 0, time.Now().Unix()
+					return nil
+				}))
+			default:
+				var fields map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(doc.Value, &fields))
+				delete(fields, damage)
+				data, err := common.Marshal(fields)
+				require.NoError(t, err)
+				require.NoError(t, store.db.Model(&controlDocument{}).Where("id = ?", 1).Update("value", string(data)).Error)
+			}
+			require.NoError(t, store.Close())
+			required, err := InspectRecoveryRequired(dir)
+			require.NoError(t, err, "an explicit inactive recovery marker still permits a healthy main database to start")
+			require.False(t, required)
+			reopened, err := OpenStore(dir)
+			if reopened != nil {
+				require.NoError(t, reopened.Close())
+			}
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestR2ChangesAfterListingPreserveArchiveAndManifest(t *testing.T) {
-	for _, change := range []string{"archive replaced", "manifest replaced", "orphan archive returned", "manifest write raced", "archive raced after head", "manifest raced after head"} {
+	for _, change := range []string{"archive replaced", "manifest replaced", "orphan archive returned", "manifest write raced", "archive raced after head", "manifest raced after head", "trailing namespace", "trailing manifest", "weak archive tag", "conditional head ignored"} {
 		t.Run(change, func(t *testing.T) {
 			manager, _, fixture := newBackupManagerFixture(t)
 			config, err := fixtureConfig(manager)
@@ -4214,6 +4651,12 @@ func TestR2ChangesAfterListingPreserveArchiveAndManifest(t *testing.T) {
 			require.NoError(t, err)
 			metadata, err := common.Marshal(manifest)
 			require.NoError(t, err)
+			if change == "trailing manifest" {
+				metadata = append(metadata, []byte("{}")...)
+			}
+			if change == "trailing namespace" {
+				marker = append(marker, []byte("{}")...)
+			}
 			var mutations atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				w.Header().Set("Content-Type", "application/xml")
@@ -4223,7 +4666,11 @@ func TestR2ChangesAfterListingPreserveArchiveAndManifest(t *testing.T) {
 				case req.URL.Query().Get("list-type") == "2":
 					objects := "<Contents><Key>" + key + ".json</Key><Size>500</Size><ETag>&quot;metadata&quot;</ETag></Contents>"
 					if change != "orphan archive returned" {
-						objects = "<Contents><Key>" + key + ".archive</Key><Size>7</Size><ETag>&quot;archive&quot;</ETag></Contents>" + objects
+						archiveTag := "&quot;archive&quot;"
+						if change == "weak archive tag" {
+							archiveTag = "W/" + archiveTag
+						}
+						objects = "<Contents><Key>" + key + ".archive</Key><Size>7</Size><ETag>" + archiveTag + "</ETag></Contents>" + objects
 					}
 					_, _ = io.WriteString(w, "<ListBucketResult>"+objects+"</ListBucketResult>")
 				case req.URL.Query().Has("uploads"):
@@ -4238,6 +4685,10 @@ func TestR2ChangesAfterListingPreserveArchiveAndManifest(t *testing.T) {
 					}
 					if change == "archive replaced" && tag == `"archive"` || change == "manifest replaced" && tag == `"metadata"` {
 						tag = `"replacement"`
+					}
+					if change == "conditional head ignored" || change == "weak archive tag" {
+						w.Header().Set("ETag", `"replacement"`)
+						return
 					}
 					w.Header().Set("ETag", tag)
 					if previous := req.Header.Get("If-Match"); previous != "" && previous != tag {
@@ -4276,7 +4727,17 @@ func TestR2ChangesAfterListingPreserveArchiveAndManifest(t *testing.T) {
 			options.BaseEndpoint, options.HTTPClient, options.Retryer = aws.String(server.URL), server.Client(), aws.NopRetryer{}
 			r.client = s3.New(options)
 			inv, err := r.List(t.Context())
+			if change == "trailing namespace" {
+				require.Error(t, err)
+				return
+			}
 			require.NoError(t, err)
+			if change == "trailing manifest" {
+				require.Len(t, inv.Backups, 1)
+				require.False(t, inv.Backups[0].Restorable)
+				require.False(t, inv.canDelete(inv.Backups[0].Manifest))
+				return
+			}
 			switch change {
 			case "manifest write raced":
 				manifest.VerifiedAt++
@@ -4326,18 +4787,83 @@ func TestLocalRepairKeepsPreviousBytesWhenAnIDIsReused(t *testing.T) {
 	require.NoError(t, verifyLocal(t.Context(), state.Local.Path, original))
 }
 
+func TestR2ProbeOnlyDeletesItsOwnObjectVersion(t *testing.T) {
+	for _, conflict := range []string{"collision", "replaced after verification", "lost response"} {
+		t.Run(conflict, func(t *testing.T) {
+			var deleted atomic.Bool
+			var payload []byte
+			var key string
+			var mu sync.Mutex
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch req.Method {
+				case http.MethodPut:
+					payload, _ = io.ReadAll(req.Body)
+					key = strings.TrimPrefix(req.URL.Path, "/test-bucket/")
+					if conflict == "collision" {
+						payload = []byte("preexisting")
+						w.WriteHeader(http.StatusPreconditionFailed)
+						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+						return
+					}
+					if conflict == "lost response" {
+						panic(http.ErrAbortHandler)
+					}
+					w.Header().Set("ETag", `"ours"`)
+				case http.MethodGet:
+					if req.URL.Query().Has("list-type") {
+						_, _ = io.WriteString(w, "<ListBucketResult><Contents><Key>"+key+"</Key></Contents></ListBucketResult>")
+						return
+					}
+					w.Header().Set("ETag", `"ours"`)
+					_, _ = w.Write(payload)
+				case http.MethodDelete:
+					assert.Equal(t, `"ours"`, req.Header.Get("If-Match"))
+					if req.Header.Get("If-Match") != "" && conflict != "lost response" {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						_, _ = io.WriteString(w, "<Error><Code>PreconditionFailed</Code></Error>")
+						return
+					}
+					deleted.Store(true)
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer server.Close()
+			m, _, _ := newBackupManagerFixture(t)
+			config, err := fixtureConfig(m)
+			require.NoError(t, err)
+			storage, err := newR2(config, uuid.NewString(), nil)
+			require.NoError(t, err)
+			defer storage.Close()
+			r := storage.(*r2Remote)
+			options := r.client.Options()
+			options.BaseEndpoint, options.HTTPClient, options.Retryer = aws.String(server.URL), server.Client(), aws.NopRetryer{}
+			r.client = s3.New(options)
+			require.Error(t, storage.Test(t.Context()))
+			assert.Equal(t, conflict == "lost response", deleted.Load())
+		})
+	}
+}
+
 func TestR2ProbeCleanupSurvivesTaskCancellation(t *testing.T) {
 	manager, _, _ := newBackupManagerFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var exists atomic.Bool
+	var payload atomic.Value
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.Method {
 		case http.MethodPut:
-			_, _ = io.Copy(io.Discard, req.Body)
+			body, _ := io.ReadAll(req.Body)
+			payload.Store(body)
 			exists.Store(true)
 			cancel() // The write committed, but the task no longer has a response.
+		case http.MethodGet:
+			w.Header().Set("ETag", `"probe"`)
+			_, _ = w.Write(payload.Load().([]byte))
 		case http.MethodDelete:
+			assert.Equal(t, `"probe"`, req.Header.Get("If-Match"))
 			exists.Store(false)
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -4424,6 +4950,31 @@ func TestR2OperationReleasesItsIdleConnection(t *testing.T) {
 	}
 }
 
+func TestRestoreRequiresSuccessfulPreflightReceipt(t *testing.T) {
+	for _, status := range []string{"running", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			m, engine, cloud := newBackupManagerFixture(t)
+			item := addCloudFixture(cloud, "snapshot", time.Now().Unix()-10)
+			task, err := m.Enqueue(t.Context(), TaskPreflight, item.ID)
+			require.NoError(t, err)
+			m.runNext(t.Context())
+			require.NoError(t, m.store.update(func(state *controlState) error {
+				state.Tasks[0].Status = status
+				return nil
+			}))
+			_, err = m.Preflight(task.ID)
+			assert.Error(t, err)
+			_, _, err = m.BeginRestore(t.Context(), task.ID, "proof")
+			assert.Error(t, err)
+			state, err := m.store.read()
+			require.NoError(t, err)
+			assert.Nil(t, state.Recovery)
+			assert.Empty(t, state.ConsumedProofs)
+			assert.Zero(t, engine.restores)
+		})
+	}
+}
+
 func TestRestoreTaskReconciliationSurvivesRestartAndAnotherRestore(t *testing.T) {
 	backupProjectionFixture(t)
 	m, engine, remote := newBackupManagerFixture(t)
@@ -4431,34 +4982,35 @@ func TestRestoreTaskReconciliationSurvivesRestartAndAnotherRestore(t *testing.T)
 	preflightTask, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
 	require.NoError(t, err)
 	m.runNext(t.Context())
-	_, found, err := m.RestoreTaskForPreflight(preflightTask.ID)
+	preflight, found, err := m.RestorePreflightStatus(preflightTask.ID)
 	require.NoError(t, err)
-	assert.False(t, found, "an unconsumed preflight has no restore result")
+	assert.Nil(t, found, "an unconsumed preflight has no restore result")
+	assert.Equal(t, preflightTask.ID, preflight.ID)
 	task, _, err := m.BeginRestore(t.Context(), preflightTask.ID, "first-verified-proof")
 	require.NoError(t, err)
-	actual, found, err := m.RestoreTaskForPreflight(preflightTask.ID)
+	_, actual, err := m.RestorePreflightStatus(preflightTask.ID)
 	require.NoError(t, err)
-	require.True(t, found)
-	assert.Equal(t, task, actual)
+	require.NotNil(t, actual)
+	assert.Equal(t, task, *actual)
 	assert.Equal(t, preflightTask.ID, actual.PreflightID)
-	_, found, err = m.RestoreTaskForPreflight(uuid.NewString())
-	require.NoError(t, err)
-	assert.False(t, found, "a different preflight cannot be mistaken for this restore")
+	_, found, err = m.RestorePreflightStatus(uuid.NewString())
+	require.ErrorIs(t, err, errBackupTaskNotFound)
+	assert.Nil(t, found, "a different preflight cannot be mistaken for this restore")
 	deleted, err := m.ClearTaskLogs([]string{preflightTask.ID})
 	require.NoError(t, err)
 	assert.Equal(t, 1, deleted, "the consumed preflight log no longer owns the restore")
 	m.runNext(t.Context())
-	actual, found, err = m.RestoreTaskForPreflight(preflightTask.ID)
+	_, actual, err = m.RestorePreflightStatus(preflightTask.ID)
 	require.NoError(t, err)
-	require.True(t, found)
+	require.NotNil(t, actual)
 	assert.Equal(t, "succeeded", actual.Status)
 	dir := m.store.Dir
 	require.NoError(t, m.store.Close())
 	m.store, err = OpenStore(dir)
 	require.NoError(t, err)
-	actual, found, err = m.RestoreTaskForPreflight(preflightTask.ID)
+	_, actual, err = m.RestorePreflightStatus(preflightTask.ID)
 	require.NoError(t, err)
-	require.True(t, found)
+	require.NotNil(t, actual)
 	assert.Equal(t, task.ID, actual.ID)
 	assert.Equal(t, "succeeded", actual.Status)
 	nextPreflight, err := m.Enqueue(t.Context(), TaskPreflight, manifest.ID)
@@ -4466,9 +5018,9 @@ func TestRestoreTaskReconciliationSurvivesRestartAndAnotherRestore(t *testing.T)
 	m.runNext(t.Context())
 	nextRestore, _, err := m.BeginRestore(t.Context(), nextPreflight.ID, "second-verified-proof")
 	require.NoError(t, err)
-	actual, found, err = m.RestoreTaskForPreflight(preflightTask.ID)
+	_, actual, err = m.RestorePreflightStatus(preflightTask.ID)
 	require.NoError(t, err)
-	require.True(t, found)
+	require.NotNil(t, actual)
 	assert.Equal(t, task.ID, actual.ID, "a newer recovery record cannot replace this preflight's result")
 	assert.Equal(t, "succeeded", actual.Status)
 	assert.NotEqual(t, nextRestore.ID, actual.ID)
@@ -4489,13 +5041,13 @@ func TestRestoreTaskReconciliationReadsLegacyRecoveryRecord(t *testing.T) {
 		}
 		return nil
 	}))
-	actual, found, err := m.RestoreTaskForPreflight(preflight.ID)
+	_, actual, err := m.RestorePreflightStatus(preflight.ID)
 	require.NoError(t, err)
-	require.True(t, found)
+	require.NotNil(t, actual)
 	assert.Equal(t, task.ID, actual.ID)
-	_, found, err = m.RestoreTaskForPreflight("")
-	require.NoError(t, err)
-	assert.False(t, found)
+	_, found, err := m.RestorePreflightStatus("")
+	require.ErrorIs(t, err, errBackupTaskNotFound)
+	assert.Nil(t, found)
 }
 
 func TestManifestDeletionIntentCannotDeleteNewSnapshotWithSameDigest(t *testing.T) {

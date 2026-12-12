@@ -41,6 +41,9 @@ export function DatabaseRestoreStatus(props: { id: string }) {
   const query = useQuery({
     queryKey: ['database-restore-status', props.id],
     queryFn: ({ signal }) => getRestoreStatus(props.id, signal),
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: 'always',
     retry: false,
     refetchInterval: (state) => {
       if (backupAccessDenied(state.state.error)) return false
@@ -50,7 +53,10 @@ export function DatabaseRestoreStatus(props: { id: string }) {
     },
     meta: { errorToast: false },
   })
-  const task = backupAccessDenied(query.error) ? undefined : query.data
+  // A task ID is public to the URL. A prior mount's response is not proof
+  // that this browser still has a valid progress cookie.
+  const task =
+    query.isFetchedAfterMount && query.isSuccess ? query.data : undefined
   return (
     <main className='mx-auto flex min-h-screen w-full max-w-5xl items-center p-4 sm:p-8'>
       <Card className='w-full min-w-0'>
@@ -63,7 +69,7 @@ export function DatabaseRestoreStatus(props: { id: string }) {
           </CardDescription>
         </CardHeader>
         <CardContent className='flex min-w-0 flex-col gap-4'>
-          {query.isLoading && (
+          {!query.isFetchedAfterMount && query.isFetching && (
             <LoadingState message={t('Loading restore progress...')} />
           )}
           {task && (

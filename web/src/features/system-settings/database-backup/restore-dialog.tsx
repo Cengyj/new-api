@@ -78,7 +78,14 @@ export function RestoreBackupDialog(props: {
       : '')
   const unconfirmed = unconfirmedPreflightID === id
   const query = useQuery({
-    queryKey: ['database-backup', 'preflight', id, unconfirmed],
+    queryKey: [
+      'database-backup',
+      'preflight',
+      userID,
+      sessionID,
+      id,
+      unconfirmed,
+    ],
     queryFn: ({ signal }) => getRestorePreflight(id, signal, unconfirmed),
     initialData: unconfirmed ? undefined : props.initial,
     // A completed log row is not the preflight itself. Always reconcile it
@@ -96,9 +103,22 @@ export function RestoreBackupDialog(props: {
       }
       // A submitted restore may temporarily close the management API. Reads
       // can resume when the database reopens; the write is never replayed.
-      if (unconfirmed && state.state.error) return 2000
       const result = state.state.data
-      if (resolveRestorePreflight(result)) return false
+      const ready = resolveRestorePreflight(result)
+      if (unconfirmed && (state.state.error || ready)) {
+        // An earlier GET can still see the preflight before execute commits.
+        if (ready && ready.expires_at <= Date.now() / 1000) return false
+        return Math.min(
+          15_000,
+          2000 *
+            Math.max(
+              1,
+              state.state.dataUpdateCount,
+              state.state.errorUpdateCount
+            )
+        )
+      }
+      if (ready) return false
       return result && 'task' in result && isBackupTaskActive(result.task)
         ? 1500
         : false

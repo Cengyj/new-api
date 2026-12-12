@@ -138,28 +138,42 @@ func (lifecycle *DatabaseRestoreLifecycle) reloadLocal(ctx context.Context, comm
 }
 
 func (lifecycle *DatabaseRestoreLifecycle) closeLocalDatabase(ctx context.Context, command backupNodeCommand) error {
+	gate := common.BusinessWork.Status()
+	if gate.Phase != common.MaintenanceFrozen || gate.Epoch != command.Epoch {
+		return common.ErrMaintenanceEpoch
+	}
 	if !lifecycle.IsExecutor() && model.DB != nil {
-		if err := model.CloseMainDatabaseForRestore(common.MaintenanceContext(ctx)); err != nil {
+		if err := model.CheckMainDatabaseDrained(); err != nil {
 			return err
+		}
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			if err := model.CloseMainDatabaseForRestore(common.MaintenanceContext(ctx)); err != nil {
+				return err
+			}
 		}
 	}
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	next := lifecycle.local
 	next.Phase, next.Error, next.Revision = "closed", "", command.Revision
+	// A peer that missed a failed reload may still have the prior namespace.
+	// It stays frozen until the subsequent reload installs a fresh generation.
+	next.RedisNamespace = command.RedisNamespace
 	return lifecycle.commitLocalLocked(next)
 }
 
 func (lifecycle *DatabaseRestoreLifecycle) resumeLocal(command backupNodeCommand) error {
 	lifecycle.mu.Lock()
-	if lifecycle.local.Phase == "closed" && model.DB != nil {
+	// A participant may have closed SQLite just before persisting "closed"
+	// failed. An abort must reopen it even if the last durable ACK is frozen.
+	if !lifecycle.IsExecutor() && (lifecycle.local.Phase == "closed" || lifecycle.local.Phase == "frozen") && model.DB != nil && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		lifecycle.mu.Unlock()
 		if err := model.ReopenMainDatabase(common.MaintenanceContext(context.Background())); err != nil {
 			return err
 		}
 		lifecycle.mu.Lock()
 	}
-	if lifecycle.local.Phase == "open" && lifecycle.local.Epoch == command.Epoch && lifecycle.local.Revision == command.Revision && lifecycle.local.RedisNamespace == command.RedisNamespace {
+	if lifecycle.local.acknowledged(command, "open") && common.BusinessWork.Status().Phase == common.MaintenanceOpen {
 		lifecycle.mu.Unlock()
 		return nil
 	}
@@ -167,15 +181,20 @@ func (lifecycle *DatabaseRestoreLifecycle) resumeLocal(command backupNodeCommand
 		lifecycle.mu.Unlock()
 		return common.ErrMaintenanceEpoch
 	}
+	if lifecycle.started && lifecycle.local.RedisNamespace != command.RedisNamespace {
+		lifecycle.mu.Unlock()
+		return common.ErrMaintenanceEpoch
+	}
+	if err := common.ConfigureRedisNamespace(command.RedisNamespace); err != nil {
+		lifecycle.mu.Unlock()
+		return err
+	}
 	next := lifecycle.local
 	next.Phase, next.Error, next.RedisNamespace = "open", "", command.RedisNamespace
 	next.Epoch, next.Revision, next.OperationID = command.Epoch, command.Revision, command.OperationID
 	err := lifecycle.commitLocalLocked(next)
 	lifecycle.mu.Unlock()
 	if err != nil {
-		return err
-	}
-	if err := common.ConfigureRedisNamespace(command.RedisNamespace); err != nil {
 		return err
 	}
 	if common.BusinessWork.Status().Phase == common.MaintenanceOpen {

@@ -110,37 +110,65 @@ func (m *Manager) Preflight(id string) (Preflight, error) {
 	if err != nil {
 		return Preflight{}, err
 	}
-	preflight, ok := state.Preflights[id]
-	if !ok {
-		return Preflight{}, errors.New("Restore preflight is not ready")
-	}
-	if preflight.ExpiresAt <= time.Now().Unix() || preflight.Revision != state.Config.Revision {
-		return Preflight{}, errors.New("Restore preflight expired; run it again")
-	}
-	return preflight.Preflight, nil
+	preflight, err := state.confirmablePreflight(id)
+	return preflight.Preflight, err
 }
 
-// RestoreTaskForPreflight reconciles an uncertain execute response through the
-// existing root-session endpoint. It grants no independent progress credential
-// and never replays the consumed authorization or the restore itself.
-func (m *Manager) RestoreTaskForPreflight(id string) (Task, bool, error) {
+func (state *controlState) confirmablePreflight(id string) (savedPreflight, error) {
+	preflight, ok := state.Preflights[id]
+	if !ok || preflight.ID != id || preflight.Manifest.ID != preflight.BackupID ||
+		!slices.ContainsFunc(state.Tasks, func(t Task) bool {
+			return t.ID == id && t.Type == TaskPreflight && t.Status == "succeeded" && t.BackupID == preflight.BackupID
+		}) {
+		return savedPreflight{}, errors.New("Restore preflight is not ready")
+	}
+	if preflight.ExpiresAt <= time.Now().Unix() || preflight.Revision != state.Config.Revision {
+		return savedPreflight{}, errors.New("Restore preflight expired; run it again")
+	}
+	return preflight, nil
+}
+
+// RestorePreflightStatus reconciles a lost execute response using one committed
+// view of the preflight, its task and the resulting restore. No proof is issued.
+func (m *Manager) RestorePreflightStatus(id string) (Preflight, *Task, error) {
+	if id == "" {
+		return Preflight{}, nil, errBackupTaskNotFound
+	}
+	if task, found, err := m.cachedTask(id); found && err == nil && task.Type == TaskPreflight && (task.Status == "pending" || task.Status == "running") {
+		return Preflight{}, &task, nil
+	}
 	state, err := m.store.read()
 	if err != nil {
-		return Task{}, false, err
-	}
-	if id == "" {
-		return Task{}, false, nil
+		return Preflight{}, nil, err
 	}
 	var legacyTaskID string
 	if record := state.Recovery; record != nil && record.Preflight.ID == id {
 		legacyTaskID = record.TaskID
 	}
-	for _, task := range state.Tasks {
+	var original *Task
+	for i := range state.Tasks {
+		task := &state.Tasks[i]
 		if task.Type == TaskRestore && (task.PreflightID == id || task.ID == legacyTaskID) {
-			return task, true, nil
+			return Preflight{}, task, nil
+		}
+		if task.ID == id && task.Type == TaskPreflight {
+			original = task
 		}
 	}
-	return Task{}, false, nil
+	if original == nil {
+		return Preflight{}, nil, errBackupTaskNotFound
+	}
+	if original.Status == "pending" || original.Status == "running" {
+		return Preflight{}, original, nil
+	}
+	if original.ErrorMessage != nil {
+		return Preflight{}, nil, original.ErrorMessage
+	}
+	if original.Error != "" {
+		return Preflight{}, nil, errors.New(original.Error)
+	}
+	preflight, err := state.confirmablePreflight(id)
+	return preflight.Preflight, nil, err
 }
 
 func (m *Manager) checkRestoreSpace(ctx context.Context, manifest Manifest, targetName string) error {
@@ -215,8 +243,8 @@ func (m *Manager) BeginRestore(ctx context.Context, preflightID, proof string) (
 		if state.Recovery != nil && state.Recovery.Phase != "completed" && state.Recovery.Phase != "failed" {
 			return errors.New("A database restore is already in progress")
 		}
-		preflight, ok := state.Preflights[preflightID]
-		if !ok || preflight.ExpiresAt <= time.Now().Unix() || preflight.Revision != state.Config.Revision {
+		preflight, err := state.confirmablePreflight(preflightID)
+		if err != nil {
 			return errors.New("Restore preflight expired; run it again")
 		}
 		if err := info.checkRestoreTarget(preflight.TargetFingerprint); err != nil {
@@ -263,12 +291,41 @@ func (m *Manager) RestoreStatus(taskID, token string) (Task, error) {
 
 func (m *Manager) recoveryPhase(taskID, phase string) error {
 	return m.store.update(func(state *controlState) error {
-		if state.Recovery == nil || state.Recovery.TaskID != taskID {
+		r := state.Recovery
+		if r == nil || r.TaskID != taskID {
 			return errors.New("Restore recovery record is missing")
 		}
-		state.Recovery.Phase = phase
+		i := slices.IndexFunc(state.Tasks, func(t Task) bool { return t.ID == taskID && t.Type == TaskRestore })
+		if i < 0 {
+			return errBackupTaskNotFound
+		}
+		task := &state.Tasks[i]
+		switch {
+		case phase == "draining" && r.Phase == "queued":
+			task.Phase, task.Progress = phase, 15
+		case phase == "frozen" && r.Phase == "draining":
+			task.Phase, task.Progress = "rollback_point", 25
+		case phase == "committed" && r.Phase == "restoring", phase == "rollback_committed" && r.Phase == "rolling_back":
+			task.Phase, task.Progress = phase, 95
+		default:
+			return errors.New("Unknown database restore recovery phase")
+		}
+		task.UpdatedAt = time.Now().Unix()
+		r.Phase = phase
 		return nil
 	})
+}
+
+// A failed release is retried without changing the committed database.
+func (r *recoveryRecord) retryPhase() string {
+	switch r.Phase {
+	case "committed", "rollback_committed":
+		return r.Phase
+	case "queued", "draining", "frozen":
+		return "aborting"
+	default:
+		return "rolling_back"
+	}
 }
 
 func (m *Manager) recheckRestore(ctx context.Context, preflight savedPreflight, revision int64) error {
@@ -300,29 +357,21 @@ func (m *Manager) executeRestore(ctx context.Context, task Task) error {
 	if err = m.recheckRestore(ctx, record.Preflight, state.Config.Revision); err != nil {
 		return errors.Join(err, m.finishRestore(task.ID, err))
 	}
-	if err = m.taskPhase(task.ID, "draining", 15); err != nil {
-		return err
-	}
 	if err = m.recoveryPhase(task.ID, "draining"); err != nil {
 		return err
 	}
+	m.projectTasks(task)
 	drainCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	err = m.lifecycle.Freeze(drainCtx, task.ID)
 	cancel()
 	if err != nil {
-		if resumeErr := m.lifecycle.Resume(context.WithoutCancel(ctx), task.ID); resumeErr != nil {
-			return errors.New("Restore drain failed and some nodes remain paused")
-		}
-		return errors.Join(err, m.finishRestore(task.ID, err))
+		return m.cancelBeforeOverwrite(ctx, task.ID, err)
 	}
 	// From here on neither request cancellation nor R2 availability may abandon
 	// the database halfway through replacement. Recovery is exclusively local.
 	ctx, stop := context.WithTimeout(common.MaintenanceContext(context.WithoutCancel(ctx)), 6*time.Hour)
 	defer stop()
 	if err = m.recoveryPhase(task.ID, "frozen"); err != nil {
-		return m.cancelBeforeOverwrite(ctx, task.ID, err)
-	}
-	if err = m.taskPhase(task.ID, "rollback_point", 25); err != nil {
 		return m.cancelBeforeOverwrite(ctx, task.ID, err)
 	}
 	if err = m.checkRestoreSpace(ctx, record.Preflight.Manifest, record.Preflight.TargetName); err != nil {
@@ -369,6 +418,7 @@ func (m *Manager) executeRestore(ctx context.Context, task Task) error {
 	if err != nil {
 		return m.cancelBeforeOverwrite(ctx, task.ID, err)
 	}
+	ctx = context.WithValue(ctx, sqliteStageKey{}, rollback.ID)
 	if err = m.applyRestore(ctx, task.ID, record.Preflight); err != nil {
 		if rollbackErr := m.rollback(ctx, task.ID, err); rollbackErr != nil {
 			return rollbackErr
@@ -404,6 +454,19 @@ func (m *Manager) applyRestore(ctx context.Context, taskID string, preflight sav
 }
 
 func (m *Manager) cancelBeforeOverwrite(ctx context.Context, taskID string, cause error) error {
+	saveErr := m.store.update(func(state *controlState) error {
+		r := state.Recovery
+		if r == nil || r.TaskID != taskID || (r.Phase != "draining" && r.Phase != "frozen") {
+			return errors.New("Restore recovery record is missing")
+		}
+		if !errors.As(cause, &r.Failure) {
+			r.Failure = common.NewMessage(cause.Error())
+		}
+		return nil
+	})
+	if saveErr != nil {
+		return errors.Join(cause, saveErr)
+	}
 	if err := m.lifecycle.Resume(context.WithoutCancel(ctx), taskID); err != nil {
 		return errors.New("Restore precheck failed; some nodes remain paused")
 	}
@@ -448,6 +511,7 @@ func (m *Manager) rollback(ctx context.Context, taskID string, cause error) erro
 			return err
 		}
 	}
+	ctx = context.WithValue(ctx, sqliteStageKey{}, record.Rollback.ID)
 	if err = m.engine.Restore(ctx, record.RollbackPath, record.Rollback, record.Preflight.TargetFingerprint); err != nil {
 		if errors.Is(err, errRestoreTargetChanged) {
 			return err
@@ -551,7 +615,7 @@ func (m *Manager) recoverRestore(ctx context.Context, record *recoveryRecord) er
 				for i := range state.Tasks {
 					task := &state.Tasks[i]
 					if task.ID == record.TaskID {
-						task.Status, task.Phase = "running", "refreshing"
+						task.Status, task.Phase = "running", record.retryPhase()
 						task.UpdatedAt, task.Error = time.Now().Unix(), err.Error()
 						task.ErrorMessage = nil
 						_ = errors.As(err, &task.ErrorMessage)

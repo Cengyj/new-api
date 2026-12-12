@@ -115,7 +115,7 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 	}
 	var inv inventory
 	if config.Enabled && config.RetentionDays != nil {
-		inv, err = m.cleanup(ctx, r, task.ID, config)
+		inv, err = m.cleanup(ctx, r, task.ID, config, &manifest)
 	} else {
 		inv, err = m.inventory(ctx, r, task.ID, config)
 	}
@@ -126,22 +126,28 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 	if manifest.DeploymentID == "" {
 		manifest.DeploymentID = state.DeploymentID
 	}
+	if err = inv.checkUploadTarget(config, manifest); err != nil {
+		return err
+	}
 	// Prove write permission before deleting anything to make upload space.
 	if err = r.Test(ctx); err != nil {
 		return err
 	}
-	for _, backup := range inv.Backups {
-		if backup.ID == manifest.ID && backup.Restorable {
-			if err = r.Verify(ctx, manifest); err != nil {
-				return err
+	for {
+		for _, backup := range inv.Backups {
+			if backup.ID == manifest.ID {
+				if err = r.Verify(ctx, manifest); err != nil {
+					return err
+				}
+				if err = m.recordReceipt(config, backup.Manifest); err != nil {
+					return err
+				}
+				return m.completeLocalCopy(ctx, backup.Manifest, path, config)
 			}
-			if err = m.recordReceipt(config, backup.Manifest); err != nil {
-				return err
-			}
-			return m.completeLocalCopy(ctx, backup.Manifest, path, config)
 		}
-	}
-	for inv.UsedBytes > config.CapacityBytes-manifest.Size {
+		if inv.UsedBytes <= config.CapacityBytes-manifest.Size {
+			break
+		}
 		var candidate *Backup
 		var reclaimable int64
 		for i := len(inv.Backups) - 1; i >= 0; i-- {
@@ -163,6 +169,9 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 		if err != nil {
 			return err
 		}
+		if err = inv.checkUploadTarget(config, manifest); err != nil {
+			return err
+		}
 	}
 	if err = m.store.update(func(state *controlState) error {
 		if err := checkOperation(ctx, *state, config, false); err != nil {
@@ -180,17 +189,9 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 	if err = m.taskPhase(task.ID, "uploading", 50); err != nil {
 		return err
 	}
-	if err = r.Upload(ctx, manifest, path); err != nil {
+	if err = m.uploadAndVerify(ctx, r, task.ID, &manifest, path); err != nil {
 		return err
 	}
-	manifest.UploadedAt = time.Now().Unix()
-	if err = m.taskPhase(task.ID, "verifying", 80); err != nil {
-		return err
-	}
-	if err = r.Verify(ctx, manifest); err != nil {
-		return err
-	}
-	manifest.VerifiedAt = time.Now().Unix()
 	if err = m.recordReceipt(config, manifest); err != nil {
 		return err
 	}
@@ -205,6 +206,25 @@ func (m *Manager) backup(ctx context.Context, r remote, task Task, config Config
 	}
 	_, err = m.inventory(ctx, r, task.ID, config)
 	return err
+}
+
+func (m *Manager) uploadAndVerify(ctx context.Context, r remote, taskID string, manifest *Manifest, path string) error {
+	var uncertain *uncertainCompletion
+	if err := r.Upload(ctx, *manifest, path); err != nil && !errors.As(err, &uncertain) {
+		return err
+	}
+	manifest.UploadedAt = time.Now().Unix()
+	if err := m.taskPhase(taskID, "verifying", 80); err != nil {
+		return err
+	}
+	if err := r.Verify(ctx, *manifest); err != nil {
+		if uncertain != nil {
+			return uncertain.error
+		}
+		return err
+	}
+	manifest.VerifiedAt = time.Now().Unix()
+	return nil
 }
 
 // A verified receipt is deployment-wide. Destination-specific state may only

@@ -37,17 +37,18 @@ const (
 )
 
 type backupNodeState struct {
-	NodeID         string `json:"node_id"`
-	StorageID      string `json:"storage_id"`
-	GatewayNode    string `json:"gateway_node"`
-	Epoch          uint64 `json:"epoch"`
-	Revision       uint64 `json:"revision"`
-	OperationID    string `json:"operation_id"`
-	Phase          string `json:"phase"`
-	Ready          bool   `json:"ready"`
-	LastSeenAt     int64  `json:"last_seen_at"`
-	Error          string `json:"error,omitempty"`
-	RedisNamespace string `json:"redis_namespace,omitempty"`
+	NodeID         string             `json:"node_id"`
+	StorageID      string             `json:"storage_id"`
+	GatewayNode    string             `json:"gateway_node"`
+	Epoch          uint64             `json:"epoch"`
+	Revision       uint64             `json:"revision"`
+	OperationID    string             `json:"operation_id"`
+	Phase          string             `json:"phase"`
+	Ready          bool               `json:"ready"`
+	LastSeenAt     int64              `json:"last_seen_at"`
+	Error          string             `json:"error,omitempty"`
+	FailedCommand  *backupNodeCommand `json:"failed_command,omitempty"`
+	RedisNamespace string             `json:"redis_namespace,omitempty"`
 }
 
 type backupClusterState struct {
@@ -166,6 +167,7 @@ func (lifecycle *DatabaseRestoreLifecycle) load() error {
 	} else if err := common.Unmarshal(data, &lifecycle.local); err != nil {
 		return errors.New("backup node state is unreadable; refusing to start database writers")
 	}
+	lifecycle.local.Error = publicNodeFailure(lifecycle.local.Error)
 	if lifecycle.local.NodeID == "" || len(lifecycle.local.NodeID) > 128 || lifecycle.local.StorageID == "" || len(lifecycle.local.StorageID) > 64 {
 		return errors.New("backup node identity is invalid")
 	}
@@ -196,10 +198,17 @@ func (lifecycle *DatabaseRestoreLifecycle) load() error {
 		if !ok || member.NodeID != lifecycle.local.NodeID || member.StorageID != lifecycle.local.StorageID {
 			return errors.New("backup executor identity does not match its original membership")
 		}
+		owners := make(map[string]bool, len(lifecycle.cluster.Members))
 		for id, member := range lifecycle.cluster.Members {
-			if id == "" || member.NodeID != id || member.StorageID == "" {
+			if id == "" || member.NodeID != id || member.StorageID == "" || owners[member.StorageID] || lifecycle.cluster.RetiredStorage[member.StorageID] {
 				return errors.New("backup membership contains an invalid node identity")
 			}
+			owners[member.StorageID] = true
+			// Preserve the member and its last durable phase, but do not treat
+			// a previous executor's heartbeat as evidence of current contact.
+			member.Ready, member.LastSeenAt = false, 0
+			member.Error = publicNodeFailure(member.Error)
+			lifecycle.cluster.Members[id] = member
 		}
 		if lifecycle.cluster.Epoch < lifecycle.local.Epoch || lifecycle.cluster.Revision < lifecycle.local.Revision ||
 			(lifecycle.cluster.Epoch == 0 && lifecycle.cluster.Phase != "open") ||
@@ -362,6 +371,9 @@ func (lifecycle *DatabaseRestoreLifecycle) commitClusterLocked(next backupCluste
 }
 
 func (lifecycle *DatabaseRestoreLifecycle) commitLocalLocked(next backupNodeState) error {
+	if next.Error == "" {
+		next.FailedCommand = nil
+	}
 	if err := writeBackupCoordinationFile(filepath.Join(lifecycle.dir, "node.json"), next); err != nil {
 		return err
 	}
@@ -389,6 +401,38 @@ func (lifecycle *DatabaseRestoreLifecycle) Close() error {
 	defer lifecycle.localMu.Unlock()
 	lifecycle.client.CloseIdleConnections()
 	return lifecycle.lock.Unlock()
+}
+
+// CheckRecovery runs before serving heartbeats. The control store commits
+// before an open command and before the first destructive database operation.
+func (lifecycle *DatabaseRestoreLifecycle) CheckRecovery(operationID, phase string) error {
+	lifecycle.mu.Lock()
+	defer lifecycle.mu.Unlock()
+	command := lifecycle.commandLocked()
+	same := operationID != "" && command.OperationID == operationID
+	switch phase {
+	case "", "completed", "failed", "queued":
+		if command.Phase == "open" {
+			return nil
+		}
+	case "draining":
+		if command.Phase == "open" || same && command.Phase == "freeze" {
+			return nil
+		}
+	case "frozen":
+		if same && (command.Phase == "freeze" || command.Phase == "close" || command.Phase == "open") {
+			return nil
+		}
+	case "restoring", "rolling_back":
+		if same && (command.Phase == "freeze" || command.Phase == "close" || command.Phase == "reload") {
+			return nil
+		}
+	case "committed", "rollback_committed":
+		if same && (command.Phase == "reload" || command.Phase == "open") {
+			return nil
+		}
+	}
+	return errors.New("database restore control record conflicts with the coordination command; preserve the original volumes and keep writers stopped")
 }
 
 // BeforeDatabaseStartup runs before InitDB/AutoMigrate. A new or restarting
@@ -596,6 +640,8 @@ func (lifecycle *DatabaseRestoreLifecycle) ServeHeartbeat(writer http.ResponseWr
 		http.Error(writer, "invalid node state", http.StatusBadRequest)
 		return
 	}
+	node.Error = publicNodeFailure(node.Error)
+	node.FailedCommand = nil // Only the originating node needs the retry binding.
 	lifecycle.mu.Lock()
 	defer lifecycle.mu.Unlock()
 	if lifecycle.closed {
@@ -626,10 +672,23 @@ func (lifecycle *DatabaseRestoreLifecycle) ServeHeartbeat(writer http.ResponseWr
 	next.HeartbeatNonces[nonce] = issuedAt + int64(backupHeartbeatLifetime/time.Second)
 	existing, known := lifecycle.cluster.Members[node.NodeID]
 	status, reason := http.StatusOK, ""
+	conflict := node.NodeID == lifecycle.local.NodeID
+	if !known {
+		for _, member := range lifecycle.cluster.Members {
+			if member.StorageID == node.StorageID {
+				conflict = true
+				break
+			}
+		}
+	}
 	if lifecycle.cluster.RetiredStorage[node.StorageID] {
 		status, reason = http.StatusForbidden, "this persistent node identity was explicitly retired"
-	} else if known && existing.StorageID != node.StorageID {
+	} else if conflict || known && existing.StorageID != node.StorageID {
 		status, reason = http.StatusConflict, "node identity is already registered to another persistent volume"
+	} else if node.Epoch > next.Epoch || node.Revision > next.Revision ||
+		node.Epoch == next.Epoch && node.OperationID != next.OperationID ||
+		known && (node.Epoch < existing.Epoch || node.Revision < existing.Revision) {
+		status, reason = http.StatusConflict, "node coordination generation is inconsistent"
 	} else if !known && lifecycle.cluster.Phase != "open" {
 		// Joining nodes stay outside this operation's fixed member set and
 		// remain stopped until the executor has committed its release.
@@ -657,24 +716,61 @@ func (lifecycle *DatabaseRestoreLifecycle) ServeHeartbeat(writer http.ResponseWr
 	_, _ = writer.Write(data)
 }
 
+// Driver, filesystem and reload errors can contain credentials or SQL values.
+// Apply the same allowlist to old peers and receipts loaded from disk.
+func publicNodeFailure(reason string) string {
+	switch reason {
+	case "", context.Canceled.Error(), context.DeadlineExceeded.Error(), common.ErrMaintenanceBusy.Error(), common.ErrMaintenanceEpoch.Error():
+		return reason
+	default:
+		return "The database restore was interrupted"
+	}
+}
+
 func (lifecycle *DatabaseRestoreLifecycle) applyCommand(ctx context.Context, command backupNodeCommand) error {
 	lifecycle.localMu.Lock()
 	defer lifecycle.localMu.Unlock()
 	lifecycle.mu.Lock()
 	local := lifecycle.local
 	lifecycle.mu.Unlock()
-	if command.Epoch < local.Epoch || command.Revision < local.Revision {
+	if command.Epoch < local.Epoch || command.Revision < local.Revision ||
+		command.Epoch == local.Epoch && command.OperationID != local.OperationID ||
+		command.Epoch > 0 && command.OperationID == "" {
 		return common.ErrMaintenanceEpoch
+	}
+	// A retry may finish the same in-progress transition. A different
+	// command, particularly an open, always needs a new revision.
+	if command.Revision == local.Revision && local.Error != "" && local.FailedCommand != nil {
+		if *local.FailedCommand != command {
+			return common.ErrMaintenanceEpoch
+		}
+	} else if command.Revision == local.Revision {
+		consistent := command.Epoch == local.Epoch && command.RedisNamespace == local.RedisNamespace
+		switch command.Phase {
+		case "freeze":
+			consistent = consistent && (local.Phase == "draining" || local.Phase == "frozen")
+		case "close":
+			consistent = consistent && local.Phase == "closed"
+		case "reload":
+			consistent = consistent && command.RedisNamespace != "" && (local.Phase == "frozen" || local.Phase == "reloaded")
+		case "open":
+			consistent = consistent && local.Phase == "open"
+		default:
+			consistent = false
+		}
+		if !consistent {
+			return common.ErrMaintenanceEpoch
+		}
 	}
 	var err error
 	switch command.Phase {
 	case "freeze":
-		if local.Revision == command.Revision && local.Epoch == command.Epoch && (local.Phase == "frozen" || local.Phase == "reloaded") {
+		if local.Error == "" && local.Revision == command.Revision && local.Epoch == command.Epoch && local.Phase == "frozen" {
 			return nil
 		}
 		err = lifecycle.freezeLocal(ctx, command)
 	case "reload":
-		if local.Revision == command.Revision && local.Epoch == command.Epoch && local.Phase == "reloaded" {
+		if local.Error == "" && local.Revision == command.Revision && local.Epoch == command.Epoch && local.Phase == "reloaded" {
 			return nil
 		}
 		lifecycle.mu.Lock()
@@ -692,7 +788,7 @@ func (lifecycle *DatabaseRestoreLifecycle) applyCommand(ctx context.Context, com
 			err = lifecycle.reloadLocal(ctx, command)
 		}
 	case "close":
-		if local.Revision == command.Revision && local.Epoch == command.Epoch && local.Phase == "closed" {
+		if local.Error == "" && local.Revision == command.Revision && local.Epoch == command.Epoch && local.Phase == "closed" {
 			return nil
 		}
 		lifecycle.mu.Lock()
@@ -717,9 +813,12 @@ func (lifecycle *DatabaseRestoreLifecycle) applyCommand(ctx context.Context, com
 	if err != nil {
 		lifecycle.mu.Lock()
 		next := lifecycle.local
-		next.Error, next.Revision = err.Error(), command.Revision
+		next.Error, next.Revision, next.FailedCommand = publicNodeFailure(err.Error()), command.Revision, &command
 		_ = lifecycle.commitLocalLocked(next)
 		lifecycle.mu.Unlock()
+		if next.Error != err.Error() {
+			return common.NewMessage("Node {{node}} could not complete restoration phase {{phase}}: {{reason}}", map[string]any{"node": local.NodeID, "phase": command.Phase, "reason": next.Error})
+		}
 	}
 	return err
 }
@@ -744,7 +843,7 @@ func (lifecycle *DatabaseRestoreLifecycle) Ready(ctx context.Context) error {
 	}
 	now := time.Now().Unix()
 	for _, member := range lifecycle.cluster.Members {
-		if !member.Ready || member.Phase != "open" || now-member.LastSeenAt > 10 {
+		if !member.Ready || !member.acknowledged(lifecycle.commandLocked(), "open") || now-member.LastSeenAt > 10 {
 			return common.NewMessage("Database restoration requires node {{node}} to be online and ready", map[string]any{"node": member.NodeID})
 		}
 	}
@@ -774,7 +873,7 @@ func (lifecycle *DatabaseRestoreLifecycle) Freeze(ctx context.Context, operation
 
 func (lifecycle *DatabaseRestoreLifecycle) Reload(ctx context.Context, operationID string) error {
 	lifecycle.mu.Lock()
-	if lifecycle.cluster.OperationID != operationID {
+	if !lifecycle.IsExecutor() || lifecycle.cluster.OperationID != operationID || lifecycle.cluster.Phase == "open" {
 		lifecycle.mu.Unlock()
 		return common.ErrMaintenanceEpoch
 	}
@@ -798,15 +897,14 @@ func (lifecycle *DatabaseRestoreLifecycle) Reload(ctx context.Context, operation
 	return lifecycle.waitMembers(acknowledgementContext, command, "reloaded")
 }
 
-// PrepareOverwrite closes SQLite handles on every participant after the
-// verified rollback point exists. The executor retains its pool until the
-// engine finishes archive preflight and performs the atomic file replacement.
+// A rollback can race an earlier reload on another node. Require a new
+// quiescent acknowledgement for every engine, including on executor restart.
+// The executor keeps its own pool for target verification and replacement.
 func (lifecycle *DatabaseRestoreLifecycle) PrepareOverwrite(ctx context.Context, operationID string) error {
-	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		return nil
-	}
 	lifecycle.mu.Lock()
-	if lifecycle.cluster.OperationID != operationID || lifecycle.cluster.Phase == "open" {
+	gate := common.BusinessWork.Status()
+	if !lifecycle.IsExecutor() || lifecycle.cluster.OperationID != operationID || lifecycle.cluster.Phase == "open" ||
+		lifecycle.local.OperationID != operationID || gate.Epoch != lifecycle.cluster.Epoch || gate.Phase != common.MaintenanceFrozen {
 		lifecycle.mu.Unlock()
 		return common.ErrMaintenanceEpoch
 	}
@@ -864,6 +962,11 @@ func (lifecycle *DatabaseRestoreLifecycle) Resume(ctx context.Context, operation
 	return lifecycle.waitMembers(resumeContext, command, "open")
 }
 
+func (node backupNodeState) acknowledged(command backupNodeCommand, phase string) bool {
+	return node.Error == "" && node.Revision == command.Revision && node.Epoch == command.Epoch &&
+		node.OperationID == command.OperationID && node.Phase == phase && node.RedisNamespace == command.RedisNamespace
+}
+
 func (lifecycle *DatabaseRestoreLifecycle) waitMembers(ctx context.Context, command backupNodeCommand, phase string) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -873,10 +976,10 @@ func (lifecycle *DatabaseRestoreLifecycle) waitMembers(ctx context.Context, comm
 		complete := true
 		var failed error
 		for _, member := range lifecycle.cluster.Members {
-			if member.Revision != command.Revision || member.Epoch != command.Epoch || member.OperationID != command.OperationID || member.Phase != phase || member.RedisNamespace != command.RedisNamespace {
+			if !member.acknowledged(command, phase) || member.NodeID != lifecycle.local.NodeID && (member.LastSeenAt == 0 || time.Now().Unix()-member.LastSeenAt > 10) {
 				complete = false
 			}
-			if member.Error != "" && member.Revision == command.Revision && member.Epoch == command.Epoch {
+			if member.Error != "" && member.LastSeenAt != 0 && member.Revision == command.Revision && member.Epoch == command.Epoch {
 				failed = common.NewMessage("Node {{node}} could not complete restoration phase {{phase}}: {{reason}}", map[string]any{"node": member.NodeID, "phase": phase, "reason": member.Error})
 				break
 			}

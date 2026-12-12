@@ -76,6 +76,7 @@ type controlState struct {
 	Preflights              map[string]savedPreflight `json:"preflights"`
 	ConsumedProofs          map[string]string         `json:"consumed_proofs"`
 	Local                   *LocalCopy                `json:"local"`
+	RetiredLocalIDs         []string                  `json:"retired_local_ids,omitempty"`
 	LocalError              string                    `json:"local_error"`
 	Cleanup                 CleanupResult             `json:"cleanup"`
 	UsedBytes               int64                     `json:"used_bytes"`
@@ -149,7 +150,7 @@ type Store struct {
 
 // A missing database is only a first startup when no credentials, SQLite
 // sidecars, or recovery material from a previous installation remain.
-func controlDatabaseExists(dir string) (bool, error) {
+func controlDatabaseExists(dir string, newLock bool) (bool, error) {
 	path := filepath.Join(dir, "control", "state.sqlite")
 	info, err := os.Lstat(path)
 	if err == nil {
@@ -161,7 +162,14 @@ func controlDatabaseExists(dir string) (bool, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	for _, name := range []string{"credential.key", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal"} {
+	// The executor lock survives a normal shutdown. Even a volume with no
+	// retained archives must not lose its receipts if both DB and key vanish.
+	if !newLock {
+		if _, err := os.Lstat(filepath.Join(dir, "control", "executor.lock")); !errors.Is(err, os.ErrNotExist) {
+			return false, errors.New("The persistent backup control database is missing")
+		}
+	}
+	for _, name := range []string{"credential.key", "credential.key.tmp", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal"} {
 		if _, err := os.Lstat(filepath.Join(dir, "control", name)); !errors.Is(err, os.ErrNotExist) {
 			return false, errors.New("The persistent backup control database is missing")
 		}
@@ -194,33 +202,40 @@ func (doc controlDocument) state() (controlState, error) {
 // InspectRecoveryRequired is a read-only startup check. An unreadable existing
 // control store is never treated as an empty, safely disabled installation.
 func InspectRecoveryRequired(dir string) (bool, error) {
+	_, phase, err := InspectRecovery(dir)
+	return err != nil || phase != "" && phase != "completed" && phase != "failed", err
+}
+
+// InspectRecovery reads only the identity and phase needed to check the
+// executor's durable command before any participant can receive it.
+func InspectRecovery(dir string) (string, string, error) {
 	path, err := filepath.Abs(filepath.Join(dir, "control", "state.sqlite"))
 	if err != nil {
-		return false, err
+		return "", "", err
 	}
-	exists, err := controlDatabaseExists(dir)
+	exists, err := controlDatabaseExists(dir, false)
 	if err != nil || !exists {
-		return err != nil, err
+		return "", "", err
 	}
 	uri := url.URL{Scheme: "file", Path: path}
 	db, err := gorm.Open(sqlite.Open(uri.String()+"?mode=ro"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		return true, err
+		return "", "", err
 	}
 	pool, err := db.DB()
 	if err != nil {
-		return true, err
+		return "", "", err
 	}
 	defer pool.Close()
 	var document controlDocument
 	if err = db.First(&document, 1).Error; err != nil {
-		return true, err
+		return "", "", err
 	}
 	state, err := document.state()
-	if err != nil {
-		return true, err
+	if err != nil || state.Recovery == nil {
+		return "", "", err
 	}
-	return state.Recovery != nil && state.Recovery.Phase != "completed" && state.Recovery.Phase != "failed", nil
+	return state.Recovery.TaskID, state.Recovery.Phase, nil
 }
 
 // OpenStore acquires a process lock before opening the independent SQLite
@@ -243,7 +258,13 @@ func OpenStore(dir string) (*Store, error) {
 			return nil, err
 		}
 	}
-	lock := flock.New(filepath.Join(abs, "control", "executor.lock"))
+	lockPath := filepath.Join(abs, "control", "executor.lock")
+	lockInfo, lockErr := os.Lstat(lockPath)
+	newLock := errors.Is(lockErr, os.ErrNotExist)
+	if !newLock && (lockErr != nil || !lockInfo.Mode().IsRegular()) {
+		return nil, errors.New("The backup executor lock must be a regular file")
+	}
+	lock := flock.New(lockPath)
 	locked, err := lock.TryLock()
 	if err != nil || !locked {
 		return nil, errors.New("The backup volume is already owned by another executor")
@@ -257,11 +278,12 @@ func OpenStore(dir string) (*Store, error) {
 	}()
 	keyPath := filepath.Join(abs, "control", "credential.key")
 	dbPath := filepath.Join(abs, "control", "state.sqlite")
-	existing, err := controlDatabaseExists(abs)
+	existing, err := controlDatabaseExists(abs, newLock)
 	if err != nil {
 		return nil, err
 	}
-	key, err := os.ReadFile(keyPath)
+	keyInfo, err := os.Lstat(keyPath)
+	var key []byte
 	if errors.Is(err, os.ErrNotExist) {
 		if existing {
 			return nil, errors.New("The persistent backup credential key is missing")
@@ -275,6 +297,14 @@ func OpenStore(dir string) (*Store, error) {
 		}
 	} else if err != nil {
 		return nil, err
+	} else {
+		if !keyInfo.Mode().IsRegular() || keyInfo.Mode().Perm()&0077 != 0 || keyInfo.Size() != 32 {
+			return nil, errors.New("The persistent backup credential key must be a private regular file of 32 bytes")
+		}
+		key, err = os.ReadFile(keyPath)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(key) != 32 {
 		return nil, errors.New("The persistent backup credential key is invalid")
@@ -323,6 +353,9 @@ func OpenStore(dir string) (*Store, error) {
 	}
 	state, err := s.read()
 	if err != nil {
+		return nil, err
+	}
+	if err := validateConfig(state.Config, state.Config.Enabled); err != nil {
 		return nil, err
 	}
 	// A control document produced before reservations had a timestamp gets a
@@ -384,6 +417,12 @@ func (s *Store) decode(doc controlDocument) (controlState, error) {
 	if err != nil {
 		return state, err
 	}
+	// These ledgers were explicit empty objects even in the first control
+	// document. Never replace damaged quota or authorization evidence.
+	if state.SuccessfulUploads == nil || state.Uploads == nil || state.Preflights == nil || state.ConsumedProofs == nil ||
+		state.Config.IntervalSeconds <= 0 || state.Config.Timezone == "" {
+		return controlState{}, errors.New("The persistent backup control document is incomplete")
+	}
 	if state.SecretCipher != "" {
 		sealed, err := base64.StdEncoding.DecodeString(state.SecretCipher)
 		if err != nil || len(sealed) < s.aead.NonceSize() {
@@ -396,23 +435,11 @@ func (s *Store) decode(doc controlDocument) (controlState, error) {
 		state.Config.SecretAccessKey = string(plain)
 	}
 	state.Config.SecretConfigured = state.Config.SecretAccessKey != ""
-	if state.SuccessfulUploads == nil {
-		state.SuccessfulUploads = map[string]int64{}
-	}
-	if state.Uploads == nil {
-		state.Uploads = map[string]uploadIntent{}
-	}
 	if state.PendingManifestDeletes == nil {
 		state.PendingManifestDeletes = map[string]Manifest{}
 	}
 	if state.InvalidBackups == nil {
 		state.InvalidBackups = map[string]string{}
-	}
-	if state.Preflights == nil {
-		state.Preflights = map[string]savedPreflight{}
-	}
-	if state.ConsumedProofs == nil {
-		state.ConsumedProofs = map[string]string{}
 	}
 	if state.Tasks == nil {
 		state.Tasks = []Task{}

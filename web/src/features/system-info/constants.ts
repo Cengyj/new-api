@@ -60,6 +60,8 @@ export const DATABASE_BACKUP_PHASE_LABEL: Record<string, string> = {
   validating: 'Validating restored data',
   refreshing: 'Refreshing connections and caches',
   committed: 'Restore committed',
+  rollback_committed: 'Database rolled back; some nodes are waiting to resume',
+  aborting: 'Restore precheck failed; some nodes remain paused',
   rolling_back: 'Rolling back the interrupted restore',
   completed: 'Completed',
   failed: 'Failed',

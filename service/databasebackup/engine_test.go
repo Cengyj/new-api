@@ -272,12 +272,17 @@ func TestInterruptedRestoreKeepsChangedTargetFenced(t *testing.T) {
 	path := filepath.Join(controlVolume, "work", "interrupted.rollback")
 	archive, err := engine.Export(ctx, path)
 	require.NoError(t, err)
+	rollbackID := uuid.NewString()
+	stage := filepath.Join(filepath.Dir(info.Name), ".newapi-restore-"+rollbackID)
+	otherStage := filepath.Join(filepath.Dir(info.Name), ".newapi-restore-"+uuid.NewString())
+	require.NoError(t, os.WriteFile(otherStage, []byte("other operation"), 0600))
+	require.NoError(t, os.Symlink(otherStage, stage))
 	require.NoError(t, manager.store.update(func(state *controlState) error {
 		task := appendTask(state, TaskRestore, uuid.NewString())
 		state.Recovery = &recoveryRecord{
 			TaskID: task.ID, Phase: "restoring", RollbackPath: path,
 			Preflight: savedPreflight{Preflight: Preflight{TargetFingerprint: info.Fingerprint}},
-			Rollback:  Manifest{Engine: info.Engine, ArchiveVersion: ArchiveVersion, ArchiveFormat: archive.Format, Size: archive.Size, SHA256: archive.SHA256},
+			Rollback:  Manifest{ID: rollbackID, Engine: info.Engine, ArchiveVersion: ArchiveVersion, ArchiveFormat: archive.Format, Size: archive.Size, SHA256: archive.SHA256},
 		}
 		return nil
 	}))
@@ -307,7 +312,19 @@ func TestInterruptedRestoreKeepsChangedTargetFenced(t *testing.T) {
 	manager, err = NewManager(controlVolume, engine, &backupTestLifecycle{})
 	require.NoError(t, err)
 	defer manager.Close()
+	require.Error(t, manager.Recover(ctx), "a symlink must not authorize replacement")
+	require.Equal(t, common.MaintenanceFrozen, common.BusinessWork.Status().Phase)
+	link, err := os.Readlink(stage)
+	require.NoError(t, err)
+	assert.Equal(t, otherStage, link)
+	require.FileExists(t, path)
+	require.NoError(t, os.Remove(stage))
+	require.NoError(t, os.WriteFile(stage, []byte("interrupted copy"), 0600))
 	require.NoError(t, manager.Recover(ctx))
+	assert.NoFileExists(t, stage)
+	untouched, err := os.ReadFile(otherStage)
+	require.NoError(t, err)
+	assert.Equal(t, "other operation", string(untouched))
 	var balance engineBalance
 	require.NoError(t, original.WithContext(common.MaintenanceContext(ctx)).First(&balance, 1).Error)
 	assert.EqualValues(t, 11, balance.Value, "rollback resumes on the original target")
@@ -334,6 +351,13 @@ func TestEngineRejectsCorruptArchiveBeforeChangingDatabase(t *testing.T) {
 	archive, err := engine.Export(ctx, path)
 	require.NoError(t, err)
 	manifest := Manifest{Engine: "sqlite", ArchiveVersion: ArchiveVersion, ArchiveFormat: archive.Format, Size: archive.Size, SHA256: archive.SHA256}
+	info, err := engine.Probe(ctx)
+	require.NoError(t, err)
+	// Valid SQLite bytes can still be the wrong snapshot. Check the copy
+	// independently of the digest validated before opening the source again.
+	changed := manifest
+	changed.SHA256 = strings.Repeat("0", 64)
+	require.ErrorContains(t, restoreSQLite(ctx, path, info, changed), "SHA-256")
 	require.NoError(t, os.Truncate(path, archive.Size/2))
 	err = engine.ValidateArchive(ctx, path, manifest)
 	require.ErrorContains(t, err, "SHA-256")
@@ -416,7 +440,8 @@ func TestEngineCleansInterruptedIsolatedPreflightFromDurableMarker(t *testing.T)
 			info, err := engine.Probe(ctx)
 			require.NoError(t, err)
 			name := preflightDatabasePrefix + strings.ReplaceAll(uuid.NewString(), "-", "")
-			directory := t.TempDir()
+			directory := filepath.Join(t.TempDir(), "work[1]")
+			require.NoError(t, os.Mkdir(directory, 0700))
 			marker, err := writeEnginePreflightMarker(directory, info, name)
 			require.NoError(t, err)
 			quote := byte('"')
@@ -424,15 +449,25 @@ func TestEngineCleansInterruptedIsolatedPreflightFromDurableMarker(t *testing.T)
 				quote = '`'
 			}
 			require.NoError(t, db.Exec("CREATE DATABASE "+quoteDatabaseIdentifier(name, quote)).Error)
+			other := filepath.Join(directory, ".engine-preflight-"+preflightDatabasePrefix+strings.ReplaceAll(uuid.NewString(), "-", "")+".json")
+			require.NoError(t, os.Rename(marker, other))
+			require.Error(t, CleanupEnginePreflights(ctx, directory), "a mismatched file must not authorize DROP")
+			require.FileExists(t, other)
+			require.NoError(t, os.Symlink(other, marker))
+			require.Error(t, CleanupEnginePreflights(ctx, directory))
+			require.NoError(t, os.Remove(marker))
+			query := "SELECT COUNT(*) FROM pg_database WHERE datname=?"
+			if dialect == "mysql" {
+				query = "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?"
+			}
+			var count int64
+			require.NoError(t, db.Raw(query, name).Scan(&count).Error)
+			require.EqualValues(t, 1, count)
+			require.NoError(t, os.Rename(other, marker))
 			require.NoError(t, CleanupEnginePreflights(ctx, directory))
 			_, err = os.Stat(marker)
 			assert.True(t, errors.Is(err, os.ErrNotExist))
-			var count int64
-			if dialect == "mysql" {
-				require.NoError(t, db.Raw("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?", name).Scan(&count).Error)
-			} else {
-				require.NoError(t, db.Raw("SELECT COUNT(*) FROM pg_database WHERE datname=?", name).Scan(&count).Error)
-			}
+			require.NoError(t, db.Raw(query, name).Scan(&count).Error)
 			assert.Zero(t, count)
 		})
 	}

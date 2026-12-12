@@ -251,6 +251,64 @@ func TestRestoreCoordinatorResumeWaitsForRemoteAcknowledgement(t *testing.T) {
 	assert.Equal(t, revision, lifecycle.cluster.Revision)
 }
 
+func TestRestoreCoordinatorRequiresFreshMemberAcknowledgement(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	command := backupNodeCommand{Epoch: 1, Revision: 4, OperationID: "restore", Phase: "open", RedisNamespace: "backup-1-3"}
+	lifecycle.cluster.Epoch, lifecycle.cluster.Revision = command.Epoch, command.Revision
+	lifecycle.cluster.OperationID, lifecycle.cluster.RedisNamespace = command.OperationID, command.RedisNamespace
+	require.NoError(t, lifecycle.applyCommand(t.Context(), command))
+	lifecycle.MarkStarted()
+	peer := lifecycle.local
+	peer.NodeID, peer.StorageID, peer.GatewayNode = "worker", "volume", "gateway"
+	lifecycle.cluster.Members[peer.NodeID] = peer
+	require.NoError(t, lifecycle.saveClusterLocked())
+	require.NoError(t, lifecycle.Close())
+
+	common.BusinessWork = common.NewWorkGate()
+	restarted, err := NewDatabaseRestoreLifecycle(lifecycle.dir)
+	require.NoError(t, err)
+	defer restarted.Close()
+	require.NoError(t, restarted.BeforeDatabaseStartup(t.Context()))
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.ErrorIs(t, restarted.Resume(cancelled, command.OperationID), context.Canceled,
+		"an open receipt from before executor restart cannot confirm a live participant")
+	require.Contains(t, restarted.cluster.Members, peer.NodeID)
+	response := httptest.NewRecorder()
+	restarted.ServeHeartbeat(response, signedRestoreHeartbeat(t, restarted, peer, time.Now(), strings.Repeat("d", 64)))
+	require.Equal(t, http.StatusOK, response.Code)
+	require.NoError(t, restarted.Resume(cancelled, command.OperationID))
+}
+
+func TestRestoreCoordinatorRejectsConflictingNodeGenerations(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	executor := lifecycle.local
+	peer := backupNodeState{NodeID: "worker", StorageID: "other-volume", GatewayNode: "peer", Phase: "open"}
+	lifecycle.cluster.Members[peer.NodeID] = peer
+	for i, conflict := range []backupNodeState{
+		executor,
+		{NodeID: "other", StorageID: peer.StorageID, Phase: "open"},
+		{NodeID: peer.NodeID, StorageID: peer.StorageID, Epoch: 1, Revision: 2, Phase: "open", OperationID: "future"},
+	} {
+		response := httptest.NewRecorder()
+		lifecycle.ServeHeartbeat(response, signedRestoreHeartbeat(t, lifecycle, conflict, time.Now(), strings.Repeat(strconv.Itoa(i), 64)))
+		assert.Equal(t, http.StatusConflict, response.Code)
+	}
+	assert.Equal(t, peer, lifecycle.cluster.Members[peer.NodeID])
+	assert.NotContains(t, lifecycle.cluster.Members, "other")
+
+	freeze := backupNodeCommand{Epoch: 1, Revision: 1, OperationID: "restore", Phase: "freeze"}
+	require.NoError(t, lifecycle.applyCommand(t.Context(), freeze))
+	for _, conflict := range []backupNodeCommand{
+		{Epoch: 1, Revision: 1, OperationID: "restore", Phase: "open"},
+		{Epoch: 1, Revision: 2, OperationID: "wrong-operation", Phase: "reload"},
+	} {
+		assert.ErrorIs(t, lifecycle.applyCommand(t.Context(), conflict), common.ErrMaintenanceEpoch)
+		assert.Equal(t, common.MaintenanceFrozen, common.BusinessWork.Status().Phase)
+	}
+	require.NoError(t, lifecycle.applyCommand(t.Context(), freeze))
+}
+
 func TestRestoreCoordinatorNewNodeCannotJoinDuringFreeze(t *testing.T) {
 	lifecycle := restoreCoordinatorFixture(t)
 	lifecycle.cluster.Epoch, lifecycle.cluster.Revision = 2, 3
@@ -265,6 +323,43 @@ func TestRestoreCoordinatorNewNodeCannotJoinDuringFreeze(t *testing.T) {
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &command))
 	assert.Equal(t, "freeze", command.Phase)
 	assert.Equal(t, uint64(2), command.Epoch)
+}
+
+func TestRestoreCoordinatorRetriesOnlyTheFailedCommand(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	_, done, err := common.BusinessWork.Begin(t.Context())
+	require.NoError(t, err)
+	defer done()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	command := backupNodeCommand{Epoch: 1, Revision: 1, OperationID: "restore", Phase: "freeze"}
+	require.ErrorIs(t, lifecycle.applyCommand(cancelled, command), context.Canceled)
+	require.NotEmpty(t, lifecycle.local.Error)
+	open := command
+	open.Phase = "open"
+	require.ErrorIs(t, lifecycle.applyCommand(t.Context(), open), common.ErrMaintenanceEpoch)
+	require.Equal(t, common.MaintenanceDraining, common.BusinessWork.Status().Phase)
+	done()
+	require.NoError(t, lifecycle.applyCommand(t.Context(), command))
+	require.Empty(t, lifecycle.local.Error)
+	require.Equal(t, common.MaintenanceFrozen, common.BusinessWork.Status().Phase)
+	open.Revision++
+	require.NoError(t, lifecycle.applyCommand(t.Context(), open))
+	require.Equal(t, common.MaintenanceOpen, common.BusinessWork.Status().Phase)
+}
+
+func TestRestoreCoordinatorNeverPublishesRawNodeErrors(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	node := backupNodeState{NodeID: "worker", StorageID: "other-volume", Phase: "open", Error: "test-private-connection-detail"}
+	response := httptest.NewRecorder()
+	lifecycle.ServeHeartbeat(response, signedRestoreHeartbeat(t, lifecycle, node, time.Now(), strings.Repeat("b", 64)))
+	require.Equal(t, http.StatusOK, response.Code)
+	data, err := os.ReadFile(filepath.Join(lifecycle.dir, "members.json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), node.Error)
+	err = lifecycle.waitMembers(t.Context(), lifecycle.commandLocked(), "open")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), node.Error)
 }
 
 func TestRestoreCoordinatorRetiredIdentityCannotRejoin(t *testing.T) {
@@ -292,6 +387,61 @@ func TestRestoreCoordinatorStartupFollowerAcknowledgesReloadWithoutDatabase(t *t
 	assert.Equal(t, "reloaded", lifecycle.local.Phase)
 	assert.Equal(t, common.MaintenanceFrozen, common.BusinessWork.Status().Phase)
 	assert.Equal(t, "new-api:deployment:test-deployment-2-5:", common.RedisNamespace())
+}
+
+func TestRestoreCoordinatorChecksRecoveryBeforeServingCommands(t *testing.T) {
+	lifecycle := restoreCoordinatorFixture(t)
+	lifecycle.cluster.OperationID = "restore"
+	for _, tc := range []struct {
+		command, phase, id string
+		allowed            bool
+	}{
+		{"open", "", "", true},
+		{"open", "queued", "next", true},
+		{"freeze", "draining", "restore", true},
+		{"close", "frozen", "restore", true},
+		{"freeze", "restoring", "restore", true}, // pre-upgrade network backup
+		{"reload", "rolling_back", "restore", true},
+		{"reload", "committed", "restore", true},
+		{"open", "rollback_committed", "restore", true},
+		{"open", "restoring", "restore", false},
+		{"open", "rolling_back", "restore", false},
+		{"close", "restoring", "other", false},
+		{"freeze", "completed", "restore", false},
+		{"close", "committed", "restore", false},
+		{"reload", "frozen", "restore", false},
+		{"reload", "", "", false},
+		{"open", "unknown", "restore", false},
+	} {
+		lifecycle.cluster.Phase = tc.command
+		assert.Equal(t, tc.allowed, lifecycle.CheckRecovery(tc.id, tc.phase) == nil, "%+v", tc)
+	}
+}
+
+func TestRestoreCoordinatorOverwriteRequiresMatchingFenceOnEveryEngine(t *testing.T) {
+	oldType := common.MainDatabaseType()
+	t.Cleanup(func() { common.SetMainDatabaseType(oldType) })
+	for _, engine := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(engine), func(t *testing.T) {
+			lifecycle := restoreCoordinatorFixture(t)
+			common.SetMainDatabaseType(engine)
+			require.ErrorIs(t, lifecycle.PrepareOverwrite(t.Context(), "another"), common.ErrMaintenanceEpoch)
+			lifecycle.cluster.Epoch, lifecycle.cluster.Revision = 1, 1
+			lifecycle.cluster.OperationID, lifecycle.cluster.Phase = "restore", "freeze"
+			require.NoError(t, lifecycle.applyCommand(t.Context(), lifecycle.commandLocked()))
+			require.ErrorIs(t, lifecycle.PrepareOverwrite(t.Context(), "another"), common.ErrMaintenanceEpoch)
+			require.NoError(t, lifecycle.Reload(t.Context(), "restore"))
+			// A participant may still be handling the previous reload. Its old
+			// phase cannot authorize rollback, including on a network database.
+			peer := lifecycle.local
+			peer.NodeID, peer.StorageID = "peer", "peer-volume"
+			lifecycle.cluster.Members[peer.NodeID] = peer
+			cancelled, cancel := context.WithCancel(t.Context())
+			cancel()
+			require.ErrorIs(t, lifecycle.PrepareOverwrite(cancelled, "restore"), context.Canceled)
+			assert.Equal(t, common.MaintenanceFrozen, common.BusinessWork.Status().Phase)
+		})
+	}
 }
 
 func TestRestoreCoordinatorClosesParticipantsBeforeOverwrite(t *testing.T) {
@@ -483,9 +633,20 @@ func TestRestoreCoordinatorSQLiteFollowerClosesAndReopensReplacedFile(t *testing
 	require.NoError(t, model.DB.Exec("VACUUM INTO ?", archive).Error)
 	require.NoError(t, model.LOG_DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", 90).Error)
 	lifecycle.controlURL = "https://executor.invalid"
-	command := backupNodeCommand{Epoch: 1, Revision: 1, OperationID: "sqlite-overwrite", Phase: "freeze"}
-	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
+	command := backupNodeCommand{Epoch: 1, Revision: 1, OperationID: "sqlite-abort", Phase: "freeze"}
+	require.NoError(t, lifecycle.applyCommand(t.Context(), command))
 	command.Phase, command.Revision = "close", 2
+	dir := lifecycle.dir
+	lifecycle.dir = filepath.Join(dir, "unwritable")
+	require.Error(t, lifecycle.applyCommand(t.Context(), command))
+	lifecycle.dir = dir
+	command.Phase, command.Revision = "open", 3
+	require.NoError(t, lifecycle.applyCommand(t.Context(), command))
+	require.NoError(t, model.LOG_DB.First(&user, user.Id).Error, "a failed close acknowledgement must not strand the pool")
+	require.Equal(t, 90, user.Quota)
+	command = backupNodeCommand{Epoch: 2, Revision: 4, OperationID: "sqlite-overwrite", Phase: "freeze"}
+	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
+	command.Phase, command.Revision = "close", 5
 	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
 	pool, err := model.DB.DB()
 	require.NoError(t, err)
@@ -494,9 +655,9 @@ func TestRestoreCoordinatorSQLiteFollowerClosesAndReopensReplacedFile(t *testing
 	require.NoError(t, err)
 	require.Error(t, logPool.Ping())
 	require.NoError(t, os.Rename(archive, path))
-	command.Phase, command.Revision, command.RedisNamespace = "reload", 3, "sqlite-replaced-1-3"
+	command.Phase, command.Revision, command.RedisNamespace = "reload", 6, "sqlite-replaced-2-6"
 	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
-	command.Phase, command.Revision = "open", 4
+	command.Phase, command.Revision = "open", 7
 	require.NoError(t, lifecycle.applyCommand(context.Background(), command))
 	require.NoError(t, model.LOG_DB.First(&user, user.Id).Error)
 	assert.Equal(t, 40, user.Quota)

@@ -291,7 +291,7 @@ func (e *mainDatabaseEngine) Restore(ctx context.Context, path string, manifest 
 	case string(common.DatabaseTypeMySQL):
 		return restoreMySQL(ctx, path, info)
 	case string(common.DatabaseTypeSQLite):
-		return restoreSQLite(ctx, path, info, manifest.Size)
+		return restoreSQLite(ctx, path, info, manifest)
 	}
 	return errors.New("This database engine is not supported for restores")
 }
@@ -365,14 +365,23 @@ func engineDatabaseError(operation string, err error) error {
 	return errors.New(operation)
 }
 
+var errArchiveMissing = errors.New("The backup archive could not be opened")
+
 func archiveDigest(ctx context.Context, path string) (int64, string, error) {
+	entry, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, "", errArchiveMissing
+	}
+	if err != nil || !entry.Mode().IsRegular() {
+		return 0, "", errors.New("The backup archive is not a regular file")
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return 0, "", errors.New("The backup archive could not be opened")
 	}
 	defer file.Close()
 	stat, err := file.Stat()
-	if err != nil || !stat.Mode().IsRegular() {
+	if err != nil || !stat.Mode().IsRegular() || !os.SameFile(entry, stat) {
 		return 0, "", errors.New("The backup archive is not a regular file")
 	}
 	hash := sha256.New()

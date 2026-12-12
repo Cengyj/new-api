@@ -34,6 +34,7 @@ import type {
 } from './types'
 
 const BASE = '/api/database-backup'
+const STATUS_TIMEOUT = 30_000
 
 export async function getBackupStatus(
   signal?: AbortSignal
@@ -41,6 +42,7 @@ export async function getBackupStatus(
   // TanStack Query deduplicates active reads and gives each refetch a new signal.
   const response = await api.get(`${BASE}/status`, {
     signal,
+    timeout: STATUS_TIMEOUT,
     disableDuplicate: true,
   })
   const status: BackupStatus = requireServerSuccess(response.data).data
@@ -66,6 +68,7 @@ export async function getBackupTask(
   try {
     const response = await api.get(`${BASE}/tasks/${encodeURIComponent(id)}`, {
       signal,
+      timeout: STATUS_TIMEOUT,
       disableDuplicate: true,
     })
     return requireServerSuccess(response.data).data
@@ -149,6 +152,7 @@ export async function getRestorePreflight(
     `${BASE}/restore/preflight/${encodeURIComponent(id)}`,
     {
       signal,
+      timeout: STATUS_TIMEOUT,
       disableDuplicate: true,
       // Restoring invalidates the old session. Let the read-only status view
       // explain that boundary instead of redirecting a pending confirmation.
@@ -190,6 +194,7 @@ export async function getRestoreStatus(
     `${BASE}/restore-status/${encodeURIComponent(id)}`,
     {
       signal,
+      timeout: STATUS_TIMEOUT,
       skipAuthRefresh: true,
       skipErrorHandler: true,
       disableDuplicate: true,

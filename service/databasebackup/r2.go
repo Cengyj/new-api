@@ -319,7 +319,11 @@ func (r *r2Remote) namespace(ctx context.Context, create bool) (string, error) {
 		Version      int    `json:"version"`
 		DeploymentID string `json:"deployment_id"`
 	}
-	if err = common.DecodeJson(io.LimitReader(result.Body, 4096), &marker); err != nil || marker.Format != "new-api-database-backup" || marker.Version != ArchiveVersion {
+	data, err := io.ReadAll(io.LimitReader(result.Body, 4097))
+	if err != nil {
+		return "", r2Error(err)
+	}
+	if len(data) > 4096 || common.Unmarshal(data, &marker) != nil || marker.Format != "new-api-database-backup" || marker.Version != ArchiveVersion {
 		return "", errors.New("The R2 prefix does not contain a supported backup namespace")
 	}
 	if _, err = uuid.Parse(marker.DeploymentID); err != nil {
@@ -526,11 +530,25 @@ func (r *r2Remote) List(ctx context.Context) (inventory, error) {
 	return inv, nil
 }
 
+// If-Match must name exactly one strong entity tag. A wildcard or a list
+// of tags would also authorize a different version of an object.
+func strongETag(tag string) bool {
+	if len(tag) <= 2 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		if tag[i] <= ' ' || tag[i] == '"' || tag[i] == 127 {
+			return false
+		}
+	}
+	return true
+}
+
 // Repeated scans still list the namespace marker, every object and every part.
 // A matching strong ETag identifies previously parsed JSON within this task.
 // Archives themselves always use a full SHA-256 readback.
 func (r *r2Remote) readListedManifest(ctx context.Context, namespace, id, etag string) (listedManifest, error) {
-	if previous, ok := r.manifests[id]; ok && previous.etag != "" && previous.etag == etag && previous.manifest.DeploymentID == namespace {
+	if previous, ok := r.manifests[id]; ok && strongETag(etag) && previous.etag == etag && previous.manifest.DeploymentID == namespace {
 		return previous, nil
 	}
 	key := r.key(id, ".json")
@@ -543,14 +561,17 @@ func (r *r2Remote) readListedManifest(ctx context.Context, namespace, id, etag s
 	}
 	defer object.Body.Close()
 	var entry listedManifest
-	if tag := aws.ToString(object.ETag); len(etag) > 2 && etag[0] == '"' && etag[len(etag)-1] == '"' && tag != "" {
+	if tag := aws.ToString(object.ETag); strongETag(etag) && tag != "" {
 		if tag != etag {
 			return listedManifest{}, errRemoteChanged
 		}
 		entry.etag = etag
 	}
-	err = common.DecodeJson(io.LimitReader(object.Body, 65536), &entry.manifest)
-	if err != nil || !validManifest(entry.manifest, namespace, id) {
+	data, err := io.ReadAll(io.LimitReader(object.Body, 65537))
+	if err != nil {
+		return listedManifest{}, r2Error(err)
+	}
+	if len(data) > 65536 || common.Unmarshal(data, &entry.manifest) != nil || !validManifest(entry.manifest, namespace, id) {
 		return listedManifest{}, nil
 	}
 	return entry, nil
@@ -571,7 +592,7 @@ func (r *r2Remote) PutManifest(ctx context.Context, m Manifest) error {
 	key := r.key(m.ID, ".json")
 	input := &s3.PutObjectInput{Bucket: &r.config.Bucket, Key: &key, Body: bytes.NewReader(data), ContentType: aws.String("application/json"), IfNoneMatch: aws.String("*")}
 	if previous, exists := r.manifests[m.ID]; exists {
-		if previous.etag == "" || !previous.manifest.sameArchive(m) {
+		if !strongETag(previous.etag) || !previous.manifest.sameArchive(m) {
 			return errRemoteChanged
 		}
 		input.IfNoneMatch, input.IfMatch = nil, &previous.etag
@@ -586,6 +607,10 @@ func (r *r2Remote) PutManifest(ctx context.Context, m Manifest) error {
 	r.manifests[m.ID] = listedManifest{etag: aws.ToString(result.ETag), manifest: m}
 	return nil
 }
+
+// Only a failed Complete can still be settled immediately by the caller's
+// mandatory full readback. Earlier failures leave the upload pending.
+type uncertainCompletion struct{ error }
 
 func (r *r2Remote) Upload(ctx context.Context, m Manifest, path string) error {
 	namespace, err := r.namespace(ctx, true)
@@ -629,11 +654,7 @@ func (r *r2Remote) Upload(ctx context.Context, m Manifest, path string) error {
 	}
 	_, err = r.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: &r.config.Bucket, Key: &key, UploadId: created.UploadId, IfNoneMatch: aws.String("*"), MultipartUpload: &types.CompletedMultipartUpload{Parts: completed}})
 	if err != nil {
-		// A lost completion response must not create a second archive or charge.
-		if verifyErr := r.Verify(ctx, m); verifyErr == nil {
-			return nil
-		}
-		return r2Error(err)
+		return &uncertainCompletion{r2Error(err)}
 	}
 	return nil
 }
@@ -692,12 +713,16 @@ func (r *r2Remote) Delete(ctx context.Context, m Manifest) (deleteResult, error)
 		return result, err
 	}
 	archiveTag := r.archives[m.ID]
-	if archiveTag == "" {
+	if !strongETag(archiveTag) {
 		return result, errRemoteChanged
 	}
 	archiveKey := r.key(m.ID, ".archive")
-	if _, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &archiveKey, IfMatch: &archiveTag}); err != nil {
+	head, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &archiveKey, IfMatch: &archiveTag})
+	if err != nil {
 		return result, r2Error(err)
+	}
+	if aws.ToString(head.ETag) != archiveTag {
+		return result, errRemoteChanged
 	}
 	// Delete the archive first. A remaining manifest is harmless and discoverable.
 	for _, extension := range []string{".archive", ".json"} {
@@ -739,7 +764,7 @@ func (r *r2Remote) DeleteManifest(ctx context.Context, manifest Manifest) error 
 // archive deletion, and a change after HEAD must still protect that object.
 func (r *r2Remote) deletionVersion(ctx context.Context, manifest Manifest) (string, error) {
 	previous, exists := r.manifests[manifest.ID]
-	if !exists || previous.etag == "" || previous.manifest != manifest {
+	if !exists || !strongETag(previous.etag) || previous.manifest != manifest {
 		return "", errRemoteChanged
 	}
 	namespace, err := r.namespace(ctx, false)
@@ -750,8 +775,12 @@ func (r *r2Remote) deletionVersion(ctx context.Context, manifest Manifest) (stri
 		return "", errRemoteChanged
 	}
 	key := r.key(manifest.ID, ".json")
-	if _, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &key, IfMatch: &previous.etag}); err != nil {
+	head, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &r.config.Bucket, Key: &key, IfMatch: &previous.etag})
+	if err != nil {
 		return "", r2Error(err)
+	}
+	if aws.ToString(head.ETag) != previous.etag {
+		return "", errRemoteChanged
 	}
 	return previous.etag, nil
 }
@@ -759,42 +788,62 @@ func (r *r2Remote) Abort(ctx context.Context, item multipartObject) error {
 	_, err := r.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: &r.config.Bucket, Key: &item.Key, UploadId: &item.ID})
 	return r2Error(err)
 }
+func (r *r2Remote) probeVersion(ctx context.Context, key string, payload []byte) (string, error) {
+	obj, err := r.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &r.config.Bucket, Key: &key})
+	if err != nil {
+		return "", r2Error(err)
+	}
+	defer obj.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(obj.Body, int64(len(payload))+1))
+	tag := aws.ToString(obj.ETag)
+	if err != nil || !bytes.Equal(data, payload) || !strongETag(tag) {
+		return "", errors.New("R2 test object verification failed")
+	}
+	return tag, nil
+}
+
 func (r *r2Remote) Test(ctx context.Context) (resultErr error) {
 	if !bucketPattern.MatchString(r.config.Bucket) {
 		return errors.New("Invalid R2 bucket name")
 	}
 	key := r.config.Prefix + "/probes/" + uuid.NewString()
-	// PUT may succeed remotely even when its response is lost. Always attempt
-	// cleanup of this unique probe, including that failure path.
+	payload := []byte(uuid.NewString())
+	var tag string
+	// A lost PUT may leave our probe or someone else's object at this key.
+	// Only a readback of our random value authorizes a conditional delete.
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if _, err := r.client.DeleteObject(cleanupCtx, &s3.DeleteObjectInput{Bucket: &r.config.Bucket, Key: &key}); err != nil {
-			resultErr = common.NewMessage("R2 test object cleanup failed: {{reason}}", map[string]any{"reason": r2Error(err).Error()})
+		var err error
+		if tag == "" {
+			tag, err = r.probeVersion(cleanupCtx, key, payload)
+			if errors.Is(err, ErrBackupMissing) {
+				return
+			}
+		}
+		if err == nil {
+			_, err = r.client.DeleteObject(cleanupCtx, &s3.DeleteObjectInput{Bucket: &r.config.Bucket, Key: &key, IfMatch: &tag})
+			err = r2Error(err)
+		}
+		if err != nil {
+			resultErr = common.NewMessage("R2 test object cleanup failed: {{reason}}", map[string]any{"reason": err.Error()})
 		}
 	}()
-	payload := []byte(uuid.NewString())
 	if _, err := r.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &r.config.Bucket, Key: &key, Body: bytes.NewReader(payload), IfNoneMatch: aws.String("*")}); err != nil {
 		return r2Error(err)
 	}
-	var operationErr error
-	obj, err := r.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &r.config.Bucket, Key: &key})
-	if err != nil {
-		operationErr = r2Error(err)
-	} else {
-		data, readErr := io.ReadAll(io.LimitReader(obj.Body, 1024))
-		_ = obj.Body.Close()
-		if readErr != nil || !bytes.Equal(data, payload) {
-			operationErr = errors.New("R2 test object verification failed")
-		}
+	var err error
+	if tag, err = r.probeVersion(ctx, key, payload); err != nil {
+		return err
 	}
 	page, err := r.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &r.config.Bucket, Prefix: &key, MaxKeys: aws.Int32(2)})
 	if err != nil {
-		operationErr = r2Error(err)
-	} else if !slices.ContainsFunc(page.Contents, func(o types.Object) bool { return aws.ToString(o.Key) == key }) {
-		operationErr = errors.New("R2 test object could not be listed")
+		return r2Error(err)
 	}
-	return operationErr
+	if !slices.ContainsFunc(page.Contents, func(o types.Object) bool { return aws.ToString(o.Key) == key }) {
+		return errors.New("R2 test object could not be listed")
+	}
+	return nil
 }
 func (r *r2Remote) Buckets(ctx context.Context) ([]string, bool, error) {
 	names := []string{}

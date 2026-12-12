@@ -83,8 +83,10 @@ func (m *Manager) runNext(ctx context.Context) time.Time {
 			storeErr := m.store.update(func(state *controlState) error {
 				for i := range state.Tasks {
 					if state.Tasks[i].ID == state.Recovery.TaskID {
+						state.Tasks[i].Phase = state.Recovery.retryPhase()
 						state.Tasks[i].Error = err.Error()
 						state.Tasks[i].UpdatedAt = time.Now().Unix()
+						state.Tasks[i].ErrorMessage = nil
 						_ = errors.As(err, &state.Tasks[i].ErrorMessage)
 					}
 				}
@@ -236,10 +238,7 @@ func (m *Manager) finishTask(task Task, err error) error {
 				current.ErrorMessage = nil
 				_ = errors.As(err, &current.ErrorMessage)
 				if task.Type == TaskRestore && state.Recovery != nil && state.Recovery.Phase != "completed" && state.Recovery.Phase != "failed" {
-					current.Status, current.Phase = "running", "rolling_back"
-					if state.Recovery.Phase == "committed" || state.Recovery.Phase == "rollback_committed" {
-						current.Phase = "refreshing"
-					}
+					current.Status, current.Phase = "running", state.Recovery.retryPhase()
 				}
 			}
 			current.ProjectionPending = current.terminal()
