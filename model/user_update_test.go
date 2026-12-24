@@ -914,16 +914,43 @@ func TestAffiliateTransferConservesFundsAndPersistsRequestResult(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Simulate losing a response after Redis has already applied the refund.
+type lostRefundReplyHook struct {
+	dropped bool
+}
+
+func (*lostRefundReplyHook) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (h *lostRefundReplyHook) AfterProcess(_ context.Context, cmd redis.Cmder) error {
+	if !h.dropped && cmd.Err() == nil && cmd.Name() == "eval" && cmd.Args()[1] == userQuotaDeltaScript {
+		h.dropped = true
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (*lostRefundReplyHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+
+func (*lostRefundReplyHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
+	return nil
+}
+
 func TestWalletRefundRearmsReminderOnlyAfterRecovery(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		batch bool
-		redis bool
+		name      string
+		batch     bool
+		redis     bool
+		loseReply bool
 	}{
 		{name: "direct"},
 		{name: "batch", batch: true},
 		{name: "redis", redis: true},
 		{name: "redis_batch", redis: true, batch: true},
+		{name: "redis_lost_reply", redis: true, loseReply: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupUserUpdateTestState(t)
@@ -955,7 +982,15 @@ func TestWalletRefundRearmsReminderOnlyAfterRecovery(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, due, "a partial refund below the threshold must not rearm")
 
+			var lost lostRefundReplyHook
+			if tc.loseReply {
+				common.RDB.AddHook(&lost)
+			}
 			require.NoError(t, IncreaseUserQuota(user.Id, 1, false))
+			if tc.loseReply {
+				require.True(t, lost.dropped)
+				assert.Equal(t, 100, getUserQuotaForPaymentGuardTest(t, user.Id))
+			}
 			balance, err := GetSettledUserQuota(user.Id)
 			require.NoError(t, err)
 			require.Equal(t, 100, balance)

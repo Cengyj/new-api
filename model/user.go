@@ -1445,9 +1445,10 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
 		common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
-	} else if quota > 0 {
-		// Both refunds and reservation rollbacks come through here. Only a
-		// recovered balance can rearm a previous low-balance reminder.
+	}
+	if quota > 0 {
+		// Redis may have applied a refund even if its reply was lost.
+		// Check the settled balance without replaying the credit.
 		rearmWalletQuotaReminderIfRecovered(id)
 	}
 	return nil
