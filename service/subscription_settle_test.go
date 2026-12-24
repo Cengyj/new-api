@@ -120,6 +120,32 @@ func TestSettleUserSubscriptionDelta(t *testing.T) {
 	})
 }
 
+func TestSubscriptionReservationRejectsOverflow(t *testing.T) {
+	for _, total := range []int64{0, math.MaxInt64} {
+		t.Run(fmt.Sprintf("plan limit %d", total), func(t *testing.T) {
+			setupSubscriptionSettleTables(t)
+			const userID = 910
+			seedUser(t, userID, 0)
+			sub := seedSubscriptionPlanAndInstance(t, userID, total, math.MaxInt64-1, false, time.Hour)
+			require.NoError(t, model.PostConsumeUserSubscriptionDelta(sub.Id, 1))
+			require.Error(t, model.PostConsumeUserSubscriptionDelta(sub.Id, 1))
+			assert.Equal(t, int64(math.MaxInt64), getSubscriptionUsed(t, sub.Id))
+
+			const requestID = "reservation-overflow"
+			_, err := model.PreConsumeUserSubscription(requestID, userID, "", 0, 1)
+			require.ErrorContains(t, err, "subscription quota insufficient")
+			assert.Equal(t, int64(math.MaxInt64), getSubscriptionUsed(t, sub.Id))
+
+			// Retrying the same request can reserve from a different eligible plan.
+			next := seedSubscriptionPlanAndInstance(t, userID, 10, 0, false, 2*time.Hour)
+			reservation, err := model.PreConsumeUserSubscription(requestID, userID, "", 0, 1)
+			require.NoError(t, err)
+			assert.Equal(t, next.Id, reservation.UserSubscriptionId)
+			assert.Equal(t, int64(1), getSubscriptionUsed(t, next.Id))
+		})
+	}
+}
+
 func TestBillingSessionSubscriptionSettleOverrunSwitchesPlanAndRejects(t *testing.T) {
 	setupSubscriptionSettleTables(t)
 

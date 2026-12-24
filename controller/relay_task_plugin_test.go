@@ -562,6 +562,13 @@ func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
 		&model.UserSubscription{},
 		&model.SubscriptionPreConsumeRecord{},
 	)
+	if dialect == common.DatabaseTypeSQLite {
+		// Bound a stalled refund if it tries to borrow a second connection
+		// while its transaction holds the only one.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		t.Cleanup(cancel)
+		db = db.WithContext(ctx)
+	}
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
@@ -731,11 +738,6 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 		{"subscription retry succeeds and settles idempotently", 1, 200, "subscription_only", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.billingPref == "subscription_only" && tc.status != 200 && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-				// model.RefundSubscriptionPreConsume opens a nested DB.Transaction,
-				// which deadlocks on a single-connection SQLite :memory: pool.
-				t.Skip("subscription refund requires multi-connection DB (verified on MySQL and PostgreSQL)")
-			}
 			initial := int(20 * common.QuotaPerUnit)
 			charge := common.QuotaRound(0.01 * common.QuotaPerUnit)
 			user := model.User{Username: fmt.Sprintf("retry_user_%d", i), AffCode: fmt.Sprintf("retry_%d", i), Quota: initial}
@@ -877,6 +879,44 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 				return u.Quota == initial-charge && u.UsedQuota == charge && tok.RemainQuota == initial-charge && tok.UsedQuota == charge
 			}, 3*time.Second, 10*time.Millisecond)
 		})
+	}
+}
+
+func TestTaskSubscriptionRefundRollbackDatabase(t *testing.T) {
+	db := setupTaskBillingDatabase(t)
+	// Leave unrelated usage on the plan so a double refund is observable.
+	sub := model.UserSubscription{UserId: 1, AmountTotal: 100, AmountUsed: 70, Status: "active"}
+	require.NoError(t, db.Create(&sub).Error)
+	record := model.SubscriptionPreConsumeRecord{
+		RequestId:          "task-refund-retry",
+		UserId:             sub.UserId,
+		UserSubscriptionId: sub.Id,
+		PreConsumed:        20,
+		Status:             "consumed",
+	}
+	require.NoError(t, db.Create(&record).Error)
+
+	const hook = "test:fail_task_refund_status"
+	fault := errors.New("refund status write failed")
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(hook, func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*model.SubscriptionPreConsumeRecord); ok {
+			tx.AddError(fault)
+		}
+	}))
+	err := model.RefundSubscriptionPreConsume(record.RequestId)
+	require.NoError(t, db.Callback().Update().Remove(hook))
+	require.ErrorIs(t, err, fault)
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	require.NoError(t, db.First(&record, record.Id).Error)
+	assert.Equal(t, int64(70), sub.AmountUsed)
+	assert.Equal(t, "consumed", record.Status)
+
+	for range 2 {
+		require.NoError(t, model.RefundSubscriptionPreConsume(record.RequestId))
+		require.NoError(t, db.First(&sub, sub.Id).Error)
+		require.NoError(t, db.First(&record, record.Id).Error)
+		assert.Equal(t, int64(50), sub.AmountUsed)
+		assert.Equal(t, "refunded", record.Status)
 	}
 }
 
