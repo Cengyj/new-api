@@ -34,7 +34,10 @@ type TopUp struct {
 	SettlementAudit *string `json:"-" gorm:"type:text"`
 	// Waffo merchant identity is frozen at checkout; nil marks legacy orders.
 	WaffoMerchantID *string `json:"-" gorm:"type:varchar(64)"`
-	Status          string  `json:"status"`
+	// The Checkout Session digest is bound once. Other gateways, legacy
+	// orders and pending checkouts without a confirmed session leave it NULL.
+	StripeSessionKey *string `json:"-" gorm:"type:varchar(48);uniqueIndex"`
+	Status           string  `json:"status"`
 }
 
 // TopUpSettlementOperator is a server-authenticated identity, never request body data.
@@ -109,6 +112,7 @@ var (
 	ErrPaymentMethodMismatch = errors.New("payment method mismatch")
 	ErrTopUpNotFound         = errors.New("topup not found")
 	ErrTopUpStatusInvalid    = errors.New("topup status invalid")
+	ErrStripeSessionMismatch = errors.New("Stripe checkout session does not match the order")
 	// The quota errors reach the web console, so they carry message keys.
 	ErrInvalidTopUpQuota        error = common.NewMessage("Invalid top-up quota")
 	ErrTopUpQuotaLimitExceeded  error = common.NewMessage("Top-up quota limit exceeded")
@@ -284,6 +288,44 @@ func GetTopUpByTradeNoWithError(tradeNo string) (*TopUp, error) {
 		return nil, err
 	}
 	return &topUp, nil
+}
+
+// GetStripeTopUpTradeNo resolves only an already bound Stripe wallet order.
+func GetStripeTopUpTradeNo(sessionKey string) (string, error) {
+	if sessionKey == "" {
+		return "", ErrStripeSessionMismatch
+	}
+	var order TopUp
+	err := DB.Select("trade_no").Where("stripe_session_key = ? AND payment_provider = ?", sessionKey, PaymentProviderStripe).Take(&order).Error
+	return order.TradeNo, err
+}
+
+// BindStripeCheckoutSession accepts either the server's creation response or
+// an authenticated callback carrying the original checkout metadata. A unique
+// index prevents a competing order from claiming the same session.
+func BindStripeCheckoutSession(tradeNo, sessionKey string) error {
+	if tradeNo == "" || sessionKey == "" {
+		return ErrStripeSessionMismatch
+	}
+	result := DB.Model(&TopUp{}).
+		Where("trade_no = ? AND payment_provider = ? AND status = ? AND stripe_session_key IS NULL", tradeNo, PaymentProviderStripe, common.TopUpStatusPending).
+		Update("stripe_session_key", sessionKey)
+	if result.Error == nil && result.RowsAffected == 1 {
+		return nil
+	}
+	// A callback can win the race and even settle the order before the
+	// creation response arrives. Reconcile a lost commit reply the same way.
+	bound, err := GetStripeTopUpTradeNo(sessionKey)
+	if err == nil && bound == tradeNo {
+		return nil
+	}
+	if result.Error != nil && err != nil {
+		return result.Error
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	return ErrStripeSessionMismatch
 }
 
 func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, targetStatus string) error {

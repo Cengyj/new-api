@@ -344,6 +344,7 @@ func syncCreditUserQuotaCache(userId int, quota int, operation string) {
 	if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
 		common.SysLog(common.LogText("failed to sync %s credit to user quota cache: %s", operation, err.Error()))
 	}
+	rearmWalletQuotaReminderIfRecovered(userId)
 }
 
 func getWalletCacheFillKey(userID int) string {
@@ -483,7 +484,11 @@ return 1`
 // Failure does not undo committed SQL. Propagate it so the caller retries the
 // same durable identity instead of acknowledging an unfinished cache credit.
 func finishWalletCreditCache(userID int, operation string, quota int) error {
-	if !common.RedisEnabled || operation == "" || quota <= 0 {
+	if operation == "" || quota <= 0 {
+		return nil
+	}
+	if !common.RedisEnabled {
+		rearmWalletQuotaReminderIfRecovered(userID)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), walletCacheCoordinationTimeout)
@@ -509,6 +514,8 @@ return 1`
 		common.SysLog(common.LogText("failed to finish wallet credit cache user_id=%d operation=%s: %s", userID, operation, err.Error()))
 		return walletCacheValidationError(err)
 	}
+	// A retry may be the first time the committed credit is visible in Redis.
+	rearmWalletQuotaReminderIfRecovered(userID)
 	return nil
 }
 

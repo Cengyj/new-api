@@ -14,6 +14,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const panicResponseMessage = "Internal server error. Please submit an issue here: https://github.com/Calcium-Ion/new-api"
+
 func RelayPanicRecover() gin.HandlerFunc {
 	return PanicRecover()
 }
@@ -51,7 +53,7 @@ func PanicRecover() gin.HandlerFunc {
 				}
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"error": gin.H{
-						"message": "Panic detected. Please submit a issue here: https://github.com/Calcium-Ion/new-api",
+						"message": panicResponseMessage,
 						"type":    "new_api_panic",
 					},
 				})

@@ -127,7 +127,7 @@ func TestUpdateOptionRatioPublicationDatabaseMatrix(t *testing.T) {
 						var response struct{ Success bool }
 						recorder := modelManagementRequest(t, UpdateOption, http.MethodPut, "/api/option/", OptionUpdateRequest{Key: option.key, Value: replacement}, &response)
 						assert.False(t, response.Success)
-						assert.Contains(t, recorder.Body.String(), "injected ratio persistence failure")
+						assert.JSONEq(t, `{"success":false,"message":"Database error, please contact the administrator","message_key":"Database error, please contact the administrator"}`, recorder.Body.String())
 						assert.Equal(t, 1, writes)
 						assert.Equal(t, expected, option.current())
 						assert.JSONEq(t, previous, common.OptionMap[option.key])

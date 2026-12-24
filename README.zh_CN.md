@@ -57,13 +57,15 @@
 ---
 
 > [!IMPORTANT]
-> 定制仓库：[Cengyj/new-api](https://github.com/Cengyj/new-api)。当前为**已合并官方 [new-api `v1.0.0-rc.52`](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.52) 的定制版本**（上游提交 `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`），保留邀请充值返利及后续本地优化。这仅记录源码整合，本次修改不发布或部署新镜像。经授权的发布运行通过镜像验证后，既有 GHCR 工作流会将定制镜像发布到 `ghcr.io/cengyj/new-api`，版本标签与上游对应：`v1.0.0-rc.52`、`v1.0.0-rc.52-amd64`、`latest` 和 `latest-amd64`。这些标签仅提供 `linux/amd64`。旧标签 `referral-rebate-rc45-amd64` 保留为兼容别名，不代表上游版本。
+> 定制仓库：[Cengyj/new-api](https://github.com/Cengyj/new-api)。当前为**已合并官方 [new-api `v1.0.0-rc.53`](https://github.com/QuantumNous/new-api/releases/tag/v1.0.0-rc.53) 的定制版本**（上游提交 `0143253591179419b6a1a374ee8e350018dd6c66`），保留邀请充值返利及后续本地优化。这仅记录源码整合，本次修改不发布或部署新镜像。经授权的发布运行通过镜像验证后，既有 GHCR 工作流会将定制镜像发布到 `ghcr.io/cengyj/new-api`，版本标签与上游对应：`v1.0.0-rc.53`、`v1.0.0-rc.53-amd64`、`latest` 和 `latest-amd64`。这些标签仅提供 `linux/amd64`。旧标签 `referral-rebate-rc45-amd64` 保留为兼容别名，不代表上游版本。
 >
-> 下方保留的上游 Docker 示例使用 `calciumion/new-api`，不会安装本仓库的定制功能。示例 Compose 支持设置 `NEW_API_IMAGE=ghcr.io/cengyj/new-api:v1.0.0-rc.52`，该标签须等待对应发布工作流成功后使用。生产部署应使用 GHCR 工作流记录并验证的固定 digest。已有生产服务器更换镜像时应保留自己的 Compose 配置。
+> 下方保留的上游 Docker 示例使用 `calciumion/new-api`，不会安装本仓库的定制功能。示例 Compose 支持设置 `NEW_API_IMAGE=ghcr.io/cengyj/new-api:v1.0.0-rc.53`，该标签须等待对应发布工作流成功后使用。生产部署应使用 GHCR 工作流记录并验证的固定 digest。已有生产服务器更换镜像时应保留自己的 Compose 配置。
 >
 > `VERSION` 记录已经合并的上游版本。GHCR 工作流为应用版本附加 `referral`、源码提交和架构，保留定制产物的可追溯性；版本和 latest 别名仅在发布分支当前提交的镜像验证通过后更新。修改这些文件只影响后续构建，已经发布的镜像 digest 仍保留原版本标识。
 >
-> 本定制版保留邀请充值返利的事务一致性、返利转入的持久化幂等身份、支付恢复及严格回调校验、钱包与认证缓存协调、支付配置原子更新，以及前端请求的账号隔离。rc.52 整合包含独立 `pluginkit/` 模块、上游认证与转发修复、模型广场排序及缓存价格展示更新。插件 API v1 文档现位于 `pluginkit/`；宿主、子模块和前端须使用同一源码版本构建。追加复审修复了模型广场响应内的配置一致性和三种数据库的旧 Unicode 邮箱身份兼容性。
+> 本定制版保留邀请充值返利的事务一致性、返利转入的持久化幂等身份、支付恢复及严格回调校验、钱包与认证缓存协调、支付配置原子更新，以及前端请求的账号隔离。模型广场仍在同一响应内使用一致的配置，三种数据库均保留对旧 Unicode 邮箱的兼容处理。宿主、前端与独立模块须从同一提交构建。插件 API v1 文档位于 `pluginkit/`。
+>
+> rc.53 的筛选器原样显示 `image` 等分组名。账号邮件采用新版发送控制，低余额提醒按结算后的钱包余额触发，Stripe 付款与 Checkout 会话绑定。升级前请暂停创建新的 Stripe 支付会话，等待旧会话完成或过期，并与 Stripe 核对尚未完成的充值和订阅订单，包含异步付款和仍在重试的回调。缺少可信会话绑定的旧单无法仅凭客户端引用自动入账。
 
 > 共享 Redis 的节点须统一升级，并保持相同的有效 `CRYPTO_SECRET`（未设置时继承 `SESSION_SECRET`）；回退时也须保持这些密钥。新旧版本不能可靠同步缓存失效通知，因此混跑的滚动升级未经验证。SQLite 应使用在线备份 API，或停写并 checkpoint 后进行一致性复制；依次复制正在写入的数据库与 WAL 文件不是原子备份。回退必须保全并对账升级后已确认的支付、返利和转入事实，单独切换源码或镜像版本不能恢复数据库与缓存状态。
 

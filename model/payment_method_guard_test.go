@@ -24,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	sqlitedriver "github.com/glebarez/go-sqlite"
 	"github.com/glebarez/sqlite"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
@@ -157,7 +158,9 @@ func TestReferralWalletRecoversLostPostgresCommitReply(t *testing.T) {
 	query := configuration.Query()
 	query.Set("sslmode", "disable") // Only the dedicated loopback test proxy.
 	configuration.RawQuery = query.Encode()
-	proxied, err := gorm.Open(postgres.New(postgres.Config{DSN: configuration.String(), PreferSimpleProtocol: true}), newGormConfig(false))
+	proxied, err := openDatabase(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{
+		DSN: configuration.String(), PreferSimpleProtocol: true,
+	}}}, false)
 	require.NoError(t, err)
 	connection, err := proxied.DB()
 	require.NoError(t, err)
@@ -686,8 +689,9 @@ func TestRechargeEpayEnforcesFinalWalletQuotaLimit(t *testing.T) {
 }
 
 type referralProcessOutcome struct {
-	Error string `json:"error"`
-	Quota int    `json:"quota,omitempty"`
+	Error      string `json:"error"`
+	SQLiteCode int    `json:"sqlite_code,omitempty"`
+	Quota      int    `json:"quota,omitempty"`
 }
 
 type referralProcessOperation struct {
@@ -709,18 +713,18 @@ func TestReferralCrossProcessWorker(t *testing.T) {
 	var dialector gorm.Dialector
 	switch dialect {
 	case "sqlite":
-		dialector = sqlite.Open(dsn)
+		dialector = sqliteDialector{sqlite.Dialector{DSN: dsn}}
 		common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	case "mysql":
-		dialector = mysql.Open(dsn)
+		dialector = mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn}}}
 		common.SetDatabaseTypes(common.DatabaseTypeMySQL, common.DatabaseTypeMySQL)
 	case "postgres":
-		dialector = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+		dialector = postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{DSN: dsn, PreferSimpleProtocol: true}}}
 		common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
 	default:
 		t.Fatal("unexpected child database dialect")
 	}
-	db, err := gorm.Open(dialector, newGormConfig(false))
+	db, err := openDatabase(dialector, false)
 	require.NoError(t, err)
 	DB, LOG_DB = db, db
 	common.RedisEnabled, common.BatchUpdateEnabled = false, false
@@ -838,6 +842,9 @@ func TestReferralCrossProcessWorker(t *testing.T) {
 		}
 		if err != nil {
 			result.Error = err.Error()
+			if sqliteErr, ok := errors.AsType[*sqlitedriver.Error](err); ok {
+				result.SQLiteCode = sqliteErr.Code()
+			}
 		}
 		encoded, marshalErr := common.Marshal(result)
 		require.NoError(t, marshalErr)
@@ -1894,7 +1901,10 @@ func TestReferralColdCacheAndWalletCreditAcrossProcesses(t *testing.T) {
 						// A real independent connection attempts the write while the
 						// other process still holds it. Rejection must not publish data.
 						waiterResult = waiter.outcome(t)
-						require.Contains(t, waiterResult.Error, "SQLITE_BUSY")
+						// SQLite's low byte identifies the primary result even for extended codes.
+						const sqliteBusy = 5
+						require.Equal(t, sqliteBusy, waiterResult.SQLiteCode&0xff, "expected SQLITE_BUSY, got %+v", waiterResult)
+						require.Equal(t, databaseErrorMessage.Error(), waiterResult.Error)
 						require.Zero(t, client.Exists(t.Context(), getUserCacheKey(invitee.Id)).Val())
 						t.Logf("independent SQLite writer rejected before holder release: %s", waiterResult.Error)
 					} else {

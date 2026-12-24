@@ -1426,10 +1426,27 @@ func walletWebhookOrder(t *testing.T, provider, tradeNo string) *model.TopUp {
 		amount = 1000 // Creem's Amount is already quota, not currency units.
 	}
 	topup := &model.TopUp{UserId: 902, Amount: amount, Money: 100, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, CreateTime: time.Now().Unix(), Status: common.TopUpStatusPending}
+	if provider == model.PaymentProviderStripe {
+		topup.StripeSessionKey = stripe.String(stripeTradeNo("cs_" + tradeNo))
+	}
 	require.NoError(t, topup.Insert())
 	require.NotNil(t, topup.CreditedQuota)
 	require.Equal(t, 1000, *topup.CreditedQuota)
 	return topup
+}
+
+func stripeCheckoutPaymentRequest(t *testing.T, keys *waffoutils.KeyPair, sessionID, marker string, amount int64) *http.Request {
+	t.Helper()
+	object := map[string]any{
+		"id": sessionID, "object": "checkout.session", "mode": "payment", "status": "complete", "payment_status": "paid",
+		"customer": "cus_fixture", "currency": "usd", "amount_total": amount,
+	}
+	if marker != "" {
+		object["metadata"] = map[string]string{"new_api_wallet_order": marker}
+	}
+	return signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, map[string]any{
+		"id": "evt_checkout", "object": "event", "type": "checkout.session.completed", "data": map[string]any{"object": object},
+	})
 }
 
 func walletWebhookRequest(t *testing.T, keys *waffoutils.KeyPair, provider, tradeNo, amount string, paid bool) *http.Request {
@@ -1463,7 +1480,7 @@ func walletWebhookRequest(t *testing.T, keys *waffoutils.KeyPair, provider, trad
 		} else if amount == "0" {
 			status = "no_payment_required"
 		}
-		object := map[string]any{"mode": "payment", "payment_link": nil, "status": "complete", "payment_status": status, "client_reference_id": tradeNo, "customer": "cus_fixture", "currency": "usd"}
+		object := map[string]any{"id": "cs_" + tradeNo, "mode": "payment", "payment_link": nil, "status": "complete", "payment_status": status, "customer": "cus_fixture", "currency": "usd"}
 		if amount != "" {
 			if value, err := strconv.ParseInt(amount, 10, 64); err == nil {
 				object["amount_total"] = value
@@ -1950,7 +1967,10 @@ func TestWalletReferralStripePersistsCreditBeforeCheckoutAndLateFailure(t *testi
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		tradeNo := request.Form.Get("client_reference_id")
+		assert.Empty(t, request.Form.Get("client_reference_id"))
+		marker := request.Form.Get("metadata[new_api_wallet_order]")
+		assert.NotEmpty(t, marker)
+		tradeNo := stripeWalletTradeNo(marker)
 		if err := model.DB.Where("trade_no = ?", tradeNo).First(&observed).Error; err != nil {
 			t.Error("checkout reached the provider before its credit was persisted", err)
 			w.WriteHeader(http.StatusBadRequest)
@@ -1961,7 +1981,7 @@ func TestWalletReferralStripePersistsCreditBeforeCheckoutAndLateFailure(t *testi
 		assert.Equal(t, common.TopUpStatusPending, observed.Status)
 		assert.Equal(t, 1000, *observed.CreditedQuota)
 		recorder := httptest.NewRecorder()
-		router.ServeHTTP(recorder, walletWebhookRequest(t, keys, model.PaymentProviderStripe, tradeNo, "90", true))
+		router.ServeHTTP(recorder, stripeCheckoutPaymentRequest(t, keys, "cs_early", marker, 90))
 		assert.Equal(t, http.StatusOK, recorder.Code)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
@@ -2711,7 +2731,17 @@ func TestWalletStripeCheckoutSDKLogsExcludeProviderResponse(t *testing.T) {
 					wantMode = "subscription"
 				}
 				assert.Equal(t, wantMode, upstreamForm.Get("mode"))
-				assert.Contains(t, output.String(), upstreamForm.Get("client_reference_id"))
+				assert.Empty(t, upstreamForm.Get("client_reference_id"))
+				if flow == "wallet" {
+					marker := upstreamForm.Get("metadata[new_api_wallet_order]")
+					require.NotEmpty(t, marker)
+					assert.Contains(t, output.String(), stripeWalletTradeNo(marker))
+					assert.NotContains(t, output.String(), marker)
+					assert.NotContains(t, recorder.Body.String(), marker)
+				} else {
+					assert.Contains(t, output.String(), "plan_id=903")
+					assert.Empty(t, upstreamForm.Get("customer_creation"))
+				}
 				assert.Same(t, configuredBackend, stripe.GetBackend(stripe.APIBackend))
 				configuredBackend.(*stripe.BackendImplementation).LeveledLogger.Errorf("unrelated Stripe SDK diagnostic")
 				logged, err := os.ReadFile(stderr.Name())
@@ -2753,30 +2783,33 @@ func TestWalletReferralStripeCheckoutRejectionPreservesCompletionPolicy(t *testi
 		{"authentication_rejected", http.StatusUnauthorized, `{"error":{"type":"invalid_request_error","message":"Invalid API Key provided"}}`, common.TopUpStatusFailed},
 		{"permission_rejected", http.StatusForbidden, `{"error":{"type":"invalid_request_error","message":"This API key does not have permission"}}`, common.TopUpStatusFailed},
 		{"callback_before_rejection", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","message":"Invalid request"}}`, common.TopUpStatusSuccess},
+		{"callback_before_conflicting_session", http.StatusOK, `{"id":"cs_different","url":"https://checkout.example.invalid/different"}`, common.TopUpStatusSuccess},
 		{"idempotency_conflict", http.StatusConflict, `{"error":{"type":"idempotency_error","message":"Request is still in progress"}}`, common.TopUpStatusPending},
 		{"mixed_error_and_session", http.StatusBadRequest, `{"error":{"type":"invalid_request_error"},"object":"checkout.session","id":"cs_fixture","url":"https://checkout.example.invalid/existing"}`, common.TopUpStatusPending},
 		{"request_key_in_use", http.StatusBadRequest, `{"error":{"type":"invalid_request_error","code":"idempotency_key_in_use"}}`, common.TopUpStatusPending},
 		{"provider_requests_retry", http.StatusBadRequest, `{"error":{"type":"invalid_request_error"}}`, common.TopUpStatusPending},
 		{"server_error", http.StatusInternalServerError, `{"error":{"type":"api_error","message":"Unknown checkout result"}}`, common.TopUpStatusPending},
 		{"unstructured_error", http.StatusBadRequest, "unstructured gateway response", common.TopUpStatusPending},
-		{"missing_checkout_url", http.StatusOK, `{}`, common.TopUpStatusPending},
-		{"empty_checkout_url", http.StatusOK, `{"url":""}`, common.TopUpStatusPending},
-		{"blank_checkout_url", http.StatusOK, `{"url":"   "}`, common.TopUpStatusPending},
+		{"missing_checkout_url", http.StatusOK, `{"id":"cs_fixture"}`, common.TopUpStatusPending},
+		{"empty_checkout_url", http.StatusOK, `{"id":"cs_fixture","url":""}`, common.TopUpStatusPending},
+		{"blank_checkout_url", http.StatusOK, `{"id":"cs_fixture","url":"   "}`, common.TopUpStatusPending},
 		{"relative_checkout_url", http.StatusOK, `{"id":"cs_fixture","url":"/checkout/session"}`, common.TopUpStatusPending},
 		{"mismatched_reference", http.StatusOK, `{"id":"cs_other","client_reference_id":"another-purchase","url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
-		{"null_reference", http.StatusOK, `{"client_reference_id":null,"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
-		{"empty_reference", http.StatusOK, `{"client_reference_id":"","url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
-		{"different_price", http.StatusOK, `{"line_items":{"data":[{"price":{"id":"price_other"},"quantity":100}]},"url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
-		{"different_quantity", http.StatusOK, `{"line_items":{"data":[{"price":{"id":"price_fixture"},"quantity":1}]},"url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
-		{"additional_item", http.StatusOK, `{"line_items":{"has_more":true,"data":[{"price":{"id":"price_fixture"},"quantity":100}]},"url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
-		{"different_customer", http.StatusOK, `{"customer":"cus_other","url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
-		{"null_existing_customer", http.StatusOK, `{"customer":null,"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
-		{"subscription_reference", http.StatusOK, `{"subscription":"sub_fixture","url":"https://checkout.example.invalid/plan"}`, common.TopUpStatusPending},
-		{"recurring_price", http.StatusOK, `{"mode":"payment","line_items":{"data":[{"price":{"id":"price_fixture","type":"recurring"},"quantity":100}]},"url":"https://checkout.example.invalid/plan"}`, common.TopUpStatusPending},
-		{"subscription_checkout", http.StatusOK, `{"mode":"subscription","url":"https://checkout.example.invalid/subscription"}`, common.TopUpStatusPending},
-		{"success_with_error", http.StatusOK, `{"url":"https://checkout.example.invalid/existing","error":{"type":"invalid_request_error"}}`, common.TopUpStatusPending},
-		{"other_environment", http.StatusOK, `{"livemode":true,"url":"https://checkout.example.invalid/live"}`, common.TopUpStatusPending},
-		{"expired_checkout", http.StatusOK, `{"mode":"payment","status":"expired","url":"https://checkout.example.invalid/expired"}`, common.TopUpStatusPending},
+		{"missing_session_id", http.StatusOK, `{"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
+		{"mismatched_metadata", http.StatusOK, `{"id":"cs_fixture","metadata":{"new_api_wallet_order":"another-checkout"},"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
+		{"null_metadata", http.StatusOK, `{"id":"cs_fixture","metadata":null,"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
+		{"empty_metadata", http.StatusOK, `{"id":"cs_fixture","metadata":{},"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
+		{"different_price", http.StatusOK, `{"id":"cs_fixture","line_items":{"data":[{"price":{"id":"price_other"},"quantity":100}]},"url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
+		{"different_quantity", http.StatusOK, `{"id":"cs_fixture","line_items":{"data":[{"price":{"id":"price_fixture"},"quantity":1}]},"url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
+		{"additional_item", http.StatusOK, `{"id":"cs_fixture","line_items":{"has_more":true,"data":[{"price":{"id":"price_fixture"},"quantity":100}]},"url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
+		{"different_customer", http.StatusOK, `{"id":"cs_fixture","customer":"cus_other","url":"https://checkout.example.invalid/other"}`, common.TopUpStatusPending},
+		{"null_existing_customer", http.StatusOK, `{"id":"cs_fixture","customer":null,"url":"https://checkout.example.invalid/unbound"}`, common.TopUpStatusPending},
+		{"subscription_reference", http.StatusOK, `{"id":"cs_fixture","subscription":"sub_fixture","url":"https://checkout.example.invalid/plan"}`, common.TopUpStatusPending},
+		{"recurring_price", http.StatusOK, `{"id":"cs_fixture","mode":"payment","line_items":{"data":[{"price":{"id":"price_fixture","type":"recurring"},"quantity":100}]},"url":"https://checkout.example.invalid/plan"}`, common.TopUpStatusPending},
+		{"subscription_checkout", http.StatusOK, `{"id":"cs_fixture","mode":"subscription","url":"https://checkout.example.invalid/subscription"}`, common.TopUpStatusPending},
+		{"success_with_error", http.StatusOK, `{"id":"cs_fixture","url":"https://checkout.example.invalid/existing","error":{"type":"invalid_request_error"}}`, common.TopUpStatusPending},
+		{"other_environment", http.StatusOK, `{"id":"cs_fixture","livemode":true,"url":"https://checkout.example.invalid/live"}`, common.TopUpStatusPending},
+		{"expired_checkout", http.StatusOK, `{"id":"cs_fixture","mode":"payment","status":"expired","url":"https://checkout.example.invalid/expired"}`, common.TopUpStatusPending},
 		{"http_401_with_checkout_url", http.StatusUnauthorized, `{"id":"cs_fixture","url":"https://checkout.example.invalid/untrusted"}`, common.TopUpStatusPending},
 		{"http_500_with_checkout_url", http.StatusInternalServerError, `{"id":"cs_fixture","url":"https://checkout.example.invalid/untrusted"}`, common.TopUpStatusPending},
 	} {
@@ -2787,7 +2820,11 @@ func TestWalletReferralStripeCheckoutRejectionPreservesCompletionPolicy(t *testi
 				stripe.SetBackend(stripe.APIBackend, originalBackend)
 				stripe.Key = originalKey
 			})
-			observed := make(chan model.TopUp, 1)
+			type checkoutObservation struct {
+				order  model.TopUp
+				marker string
+			}
+			observed := make(chan checkoutObservation, 1)
 			existingCustomer := tc.name == "different_customer" || tc.name == "null_existing_customer"
 			if existingCustomer {
 				require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 902).Update("stripe_customer", "cus_original").Error)
@@ -2798,17 +2835,18 @@ func TestWalletReferralStripeCheckoutRejectionPreservesCompletionPolicy(t *testi
 					return
 				}
 				var order model.TopUp
-				if !assert.NoError(t, model.DB.Where("trade_no = ?", request.Form.Get("client_reference_id")).First(&order).Error) {
+				marker := request.Form.Get("metadata[new_api_wallet_order]")
+				if !assert.NotEmpty(t, marker) || !assert.NoError(t, model.DB.Where("trade_no = ?", stripeWalletTradeNo(marker)).First(&order).Error) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				observed <- order
+				observed <- checkoutObservation{order, marker}
 				if existingCustomer {
 					assert.Equal(t, "cus_original", request.Form.Get("customer"))
 				}
 				if tc.wantStatus == common.TopUpStatusSuccess {
 					callback := httptest.NewRecorder()
-					router.ServeHTTP(callback, walletWebhookRequest(t, keys, model.PaymentProviderStripe, order.TradeNo, "90", true))
+					router.ServeHTTP(callback, stripeCheckoutPaymentRequest(t, keys, "cs_recovery", marker, 90))
 					assert.Equal(t, http.StatusOK, callback.Code)
 				}
 				if tc.name == "provider_requests_retry" {
@@ -2826,12 +2864,13 @@ func TestWalletReferralStripeCheckoutRejectionPreservesCompletionPolicy(t *testi
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, request)
 			assert.Contains(t, recorder.Body.String(), `"message":"error"`)
-			var order model.TopUp
+			var result checkoutObservation
 			select {
-			case order = <-observed:
+			case result = <-observed:
 			default:
 				t.Fatal("checkout did not reach the isolated Stripe HTTP fixture")
 			}
+			order, marker := result.order, result.marker
 			require.Equal(t, common.TopUpStatusPending, order.Status)
 			var response struct {
 				MessageKey string `json:"message_key"`
@@ -2851,6 +2890,9 @@ func TestWalletReferralStripeCheckoutRejectionPreservesCompletionPolicy(t *testi
 			assert.Equal(t, tc.wantStatus, order.Status)
 			if tc.wantStatus == common.TopUpStatusSuccess {
 				assert.Positive(t, order.CompleteTime)
+				require.NotNil(t, order.StripeSessionKey)
+				assert.Equal(t, stripeTradeNo("cs_recovery"), *order.StripeSessionKey)
+				assert.NotContains(t, recorder.Body.String(), "https://checkout.example.invalid/different")
 				var buyer model.User
 				require.NoError(t, model.DB.First(&buyer, order.UserId).Error)
 				assert.Equal(t, 990, buyer.Quota)
@@ -2880,7 +2922,7 @@ func TestWalletReferralStripeCheckoutRejectionPreservesCompletionPolicy(t *testi
 			if tc.wantStatus == common.TopUpStatusPending && tc.name != "subscription_checkout" && tc.name != "expired_checkout" {
 				for range 2 {
 					recorder = httptest.NewRecorder()
-					router.ServeHTTP(recorder, walletWebhookRequest(t, keys, model.PaymentProviderStripe, order.TradeNo, "90", true))
+					router.ServeHTTP(recorder, stripeCheckoutPaymentRequest(t, keys, "cs_recovery", marker, 90))
 					assert.Equal(t, http.StatusOK, recorder.Code)
 				}
 				require.NoError(t, model.DB.First(&invitee, 902).Error)
@@ -3666,7 +3708,7 @@ func TestWalletStripePaymentPreservesCustomerForNextCheckout(t *testing.T) {
 			router, keys := walletCheckoutFixture(t)
 			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 902).Update("stripe_customer", "cus_existing").Error)
 			order := walletWebhookOrder(t, model.PaymentProviderStripe, "stripe-customer")
-			object := map[string]any{"client_reference_id": order.TradeNo, "mode": "payment", "status": "complete", "payment_status": "paid", "amount_total": 9000, "currency": "usd"}
+			object := map[string]any{"id": "cs_" + order.TradeNo, "mode": "payment", "status": "complete", "payment_status": "paid", "amount_total": 9000, "currency": "usd"}
 			if tc.name != "customer_omitted" {
 				object["customer"] = tc.customer
 			}
@@ -3690,7 +3732,7 @@ func TestWalletStripePaymentPreservesCustomerForNextCheckout(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, tc.want, r.FormValue("customer"))
 				assert.Empty(t, r.FormValue("customer_creation"))
-				_, _ = io.WriteString(w, `{"url":"https://checkout.example.invalid/next"}`)
+				_, _ = io.WriteString(w, `{"id":"cs_next","url":"https://checkout.example.invalid/next"}`)
 			}))
 			defer server.Close()
 			stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{URL: stripe.String(server.URL), HTTPClient: server.Client(), MaxNetworkRetries: stripe.Int64(0)}))
@@ -3705,7 +3747,7 @@ func TestWalletStripePaymentPreservesCustomerForNextCheckout(t *testing.T) {
 func TestWalletReferralStripeDelayedPaymentSettlesOnlyAfterSuccessEvent(t *testing.T) {
 	router, keys := walletWebhookFixture(t)
 	order := walletWebhookOrder(t, model.PaymentProviderStripe, "stripe-delayed-payment")
-	object := map[string]any{"mode": "payment", "payment_link": nil, "status": "complete", "payment_status": "unpaid", "client_reference_id": order.TradeNo, "amount_total": 9000, "customer": "cus_fixture", "currency": "usd"}
+	object := map[string]any{"mode": "payment", "payment_link": nil, "status": "complete", "payment_status": "unpaid", "id": "cs_" + order.TradeNo, "amount_total": 9000, "customer": "cus_fixture", "currency": "usd"}
 	payload := map[string]any{"id": "evt_delayed", "object": "event", "type": "checkout.session.completed", "data": map[string]any{"object": object}}
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, payload))
@@ -3756,7 +3798,7 @@ func TestWalletStripeContradictoryPaymentStatusPreservesOriginalOrder(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			order := walletWebhookOrder(t, model.PaymentProviderStripe, tc.name)
 			payload := map[string]any{"id": "evt_" + tc.name, "object": "event", "type": tc.eventType, "data": map[string]any{"object": map[string]any{
-				"object": "checkout.session", "client_reference_id": order.TradeNo, "mode": "payment", "status": tc.status,
+				"object": "checkout.session", "id": "cs_" + order.TradeNo, "mode": "payment", "status": tc.status,
 				"payment_status": tc.paymentStatus, "amount_total": 9000, "currency": "usd",
 			}}}
 			w := httptest.NewRecorder()
@@ -3792,6 +3834,8 @@ func TestWalletStripeCheckoutSourceCannotSettleOrTerminateAnotherOrder(t *testin
 		wallet       bool
 	}{
 		{name: "api_payment", mode: "payment", wallet: true},
+		{name: "different_session_same_client_reference", mode: "payment"},
+		{name: "different_metadata_same_session", mode: "payment"},
 		{name: "connected_account_payment", mode: "payment", account: "acct_other_merchant"},
 		{name: "public_payment_link", mode: "payment", paymentLink: "plink_public_low_price"},
 		{name: "expanded_payment_link", mode: "payment", paymentLink: map[string]any{"id": "plink_public_low_price"}},
@@ -3804,7 +3848,12 @@ func TestWalletStripeCheckoutSourceCannotSettleOrTerminateAnotherOrder(t *testin
 			t.Run(source.name+"/"+eventType, func(t *testing.T) {
 				router, keys := walletWebhookFixture(t)
 				order := walletWebhookOrder(t, model.PaymentProviderStripe, "stripe-source-order")
-				object := map[string]any{"id": "cs_fixture", "object": "checkout.session", "mode": source.mode, "payment_link": source.paymentLink, "status": "complete", "payment_status": "paid", "client_reference_id": order.TradeNo, "amount_total": 100, "customer": "cus_fixture", "currency": "usd"}
+				object := map[string]any{"id": "cs_" + order.TradeNo, "object": "checkout.session", "mode": source.mode, "payment_link": source.paymentLink, "status": "complete", "payment_status": "paid", "client_reference_id": order.TradeNo, "amount_total": 100, "customer": "cus_fixture", "currency": "usd"}
+				if source.name == "different_session_same_client_reference" {
+					object["id"] = "cs_unrelated"
+				} else if source.name == "different_metadata_same_session" {
+					object["metadata"] = map[string]string{"new_api_wallet_order": "unrelated"}
+				}
 				if source.wallet {
 					object["subscription"] = nil
 				} else if source.subscription != "" {
@@ -3867,23 +3916,122 @@ func TestWalletStripeCheckoutSourceCannotSettleOrTerminateAnotherOrder(t *testin
 	}
 }
 
+func TestWalletStripeRecoveryCannotSwitchOrdersOrSessions(t *testing.T) {
+	router, keys := walletWebhookFixture(t)
+	const marker, secondMarker = "server-correlation-first", "server-correlation-second"
+	const sessionID = "cs_initial_recovery"
+	first, second := stripeWalletTradeNo(marker), stripeWalletTradeNo(secondMarker)
+	upstream := stripeTradeNo("cs_upstream")
+	const legacy = "ref_legacy_custom"
+	for _, tradeNo := range []string{first, second, upstream, legacy} {
+		order := model.TopUp{
+			UserId: 902, Amount: 100, Money: 100, TradeNo: tradeNo, Status: common.TopUpStatusPending,
+			PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe,
+		}
+		require.NoError(t, order.Insert())
+	}
+	logs := walletPaymentLogCapture(t)
+	for _, tc := range []struct {
+		sessionID, marker, clientRef string
+		wantStatus                   int
+	}{
+		{"", marker, first, http.StatusBadRequest},
+		{sessionID, "", legacy, http.StatusOK},
+		{sessionID, first, first, http.StatusOK},
+		{"cs_upstream", marker, first, http.StatusOK},
+	} {
+		object := map[string]any{
+			"id": tc.sessionID, "mode": "payment", "status": "complete", "payment_status": "paid",
+			"client_reference_id": tc.clientRef, "amount_total": 10000, "currency": "usd",
+		}
+		if tc.marker != "" {
+			object["metadata"] = map[string]string{"new_api_wallet_order": tc.marker}
+		}
+		payload := map[string]any{"type": "checkout.session.completed", "data": map[string]any{"object": object}}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, payload))
+		assert.Equal(t, tc.wantStatus, response.Code)
+	}
+	var count int64
+	require.NoError(t, model.DB.Model(&model.TopUp{}).Where("stripe_session_key IS NOT NULL OR status <> ?", common.TopUpStatusPending).Count(&count).Error)
+	require.Zero(t, count)
+
+	const fault = "test:stripe_session_binding"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(fault, func(tx *gorm.DB) {
+		if tx.Statement.Table == "top_ups" {
+			tx.AddError(errors.New("checkout binding unavailable"))
+		}
+	}))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, stripeCheckoutPaymentRequest(t, keys, sessionID, marker, 10000))
+	require.NoError(t, model.DB.Callback().Update().Remove(fault))
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+
+	for _, tc := range []struct{ sessionID, marker string }{
+		{sessionID, marker}, {sessionID, secondMarker}, {"cs_other", marker}, {sessionID, marker},
+		{"cs_upstream", ""}, {"cs_upstream", ""},
+	} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, stripeCheckoutPaymentRequest(t, keys, tc.sessionID, tc.marker, 10000))
+		require.Equal(t, http.StatusOK, response.Code)
+	}
+	for _, tc := range []struct{ tradeNo, sessionID string }{{first, sessionID}, {upstream, "cs_upstream"}, {second, ""}, {legacy, ""}} {
+		order, err := model.GetTopUpByTradeNoWithError(tc.tradeNo)
+		require.NoError(t, err)
+		if tc.sessionID == "" {
+			assert.Nil(t, order.StripeSessionKey)
+			assert.Equal(t, common.TopUpStatusPending, order.Status)
+			continue
+		}
+		require.NotNil(t, order.StripeSessionKey)
+		assert.Equal(t, stripeTradeNo(tc.sessionID), *order.StripeSessionKey)
+		assert.Equal(t, common.TopUpStatusSuccess, order.Status)
+		receipt, err := common.Marshal(order)
+		require.NoError(t, err)
+		assert.NotContains(t, string(receipt), "stripe_session_key")
+		assert.NotContains(t, string(receipt), tc.sessionID)
+	}
+	assert.NotContains(t, logs.String(), marker)
+	assert.NotContains(t, logs.String(), sessionID)
+	var buyer model.User
+	require.NoError(t, model.DB.First(&buyer, 902).Error)
+	assert.Equal(t, 1990, buyer.Quota)
+	require.NoError(t, model.DB.Model(&model.ReferralRebate{}).Count(&count).Error)
+	assert.EqualValues(t, 2, count)
+}
+
 func TestWalletStripeSourceCheckPreservesSubscriptionDispatch(t *testing.T) {
 	for _, eventType := range []string{"checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed", "checkout.session.expired"} {
 		t.Run(eventType, func(t *testing.T) {
 			router, keys := walletWebhookFixture(t)
-			// Subscription completion reads database time using a second connection.
-			sqlDB, err := model.DB.DB()
-			require.NoError(t, err)
-			sqlDB.SetMaxOpenConns(2)
+			setting.StripePriceId = "" // The wallet Price is independent of the plan Price.
 			require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}))
 			plan := model.SubscriptionPlan{Id: 904, Title: "Stripe dispatch fixture", PriceAmount: 100, Enabled: true, StripePriceId: "price_fixture", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1}
 			require.NoError(t, model.DB.Create(&plan).Error)
 			model.InvalidateSubscriptionPlanCache(plan.Id)
 			t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(plan.Id) })
-			_, err = model.GetSubscriptionPlanById(plan.Id)
-			require.NoError(t, err)
-			order := model.SubscriptionOrder{UserId: 902, PlanId: plan.Id, TradeNo: "stripe-subscription-dispatch", PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}
-			require.NoError(t, model.DB.Create(&order).Error)
+			previous := stripe.GetBackend(stripe.APIBackend)
+			t.Cleanup(func() { stripe.SetBackend(stripe.APIBackend, previous) })
+			transport := walletCheckoutTransport(func(request *http.Request) (*http.Response, error) {
+				require.NoError(t, request.ParseForm())
+				assert.Equal(t, "subscription", request.Form.Get("mode"))
+				assert.Equal(t, plan.StripePriceId, request.Form.Get("line_items[0][price]"))
+				assert.Empty(t, request.Form.Get("customer_creation"))
+				assert.Empty(t, request.Form.Get("client_reference_id"))
+				body := `{"id":"cs_subscription_fixture","object":"checkout.session","mode":"subscription","status":"open","line_items":{"data":[{"price":{"id":"price_fixture","type":"recurring"},"quantity":1}]},"url":"https://checkout.example.invalid/plan"}`
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+				HTTPClient: &http.Client{Transport: transport}, MaxNetworkRetries: stripe.Int64(0), EnableTelemetry: stripe.Bool(false),
+			}))
+			router.POST("/subscription", func(c *gin.Context) { c.Set("id", 902) }, SubscriptionRequestStripePay)
+			create := httptest.NewRecorder()
+			router.ServeHTTP(create, httptest.NewRequest(http.MethodPost, "/subscription", strings.NewReader(`{"plan_id":904}`)))
+			require.Contains(t, create.Body.String(), "https://checkout.example.invalid/plan")
+			require.NotContains(t, create.Body.String(), "cs_subscription_fixture")
+			var order model.SubscriptionOrder
+			require.NoError(t, model.DB.First(&order).Error)
+			require.Equal(t, stripeTradeNo("cs_subscription_fixture"), order.TradeNo)
 			object := map[string]any{"id": "cs_subscription_fixture", "object": "checkout.session", "mode": "subscription", "payment_link": nil, "status": "complete", "payment_status": "paid", "client_reference_id": order.TradeNo, "amount_total": 9000, "currency": "usd"}
 			wantStatus, wantSubscriptions := common.TopUpStatusSuccess, int64(1)
 			switch eventType {
@@ -3895,6 +4043,30 @@ func TestWalletStripeSourceCheckPreservesSubscriptionDispatch(t *testing.T) {
 				wantStatus, wantSubscriptions = common.TopUpStatusPending, 0
 			}
 			payload := map[string]any{"id": "evt_subscription_source", "object": "event", "type": eventType, "data": map[string]any{"object": object}}
+			// Even a matching client_reference_id cannot select another subscription.
+			object["id"] = "cs_other_subscription"
+			wrong := httptest.NewRecorder()
+			router.ServeHTTP(wrong, signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, payload))
+			require.Equal(t, http.StatusOK, wrong.Code)
+			object["id"] = "cs_subscription_fixture"
+			delete(object, "client_reference_id")
+			if eventType == "checkout.session.async_payment_succeeded" {
+				object["payment_status"] = "unpaid"
+				wrong = httptest.NewRecorder()
+				router.ServeHTTP(wrong, signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, payload))
+				require.Equal(t, http.StatusOK, wrong.Code)
+				object["payment_status"] = "paid"
+			}
+			require.NoError(t, model.DB.First(&order, order.Id).Error)
+			require.Equal(t, common.TopUpStatusPending, order.Status)
+			// A cold plan lookup and database time must use the transaction's
+			// connection. Bound stalled callbacks if the single-slot pool regresses.
+			model.InvalidateSubscriptionPlanCache(plan.Id)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			db := model.DB
+			model.DB = db.WithContext(ctx)
+			defer func() { model.DB = db }()
 			for range 2 {
 				recorder := httptest.NewRecorder()
 				router.ServeHTTP(recorder, signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, payload))
@@ -3937,12 +4109,14 @@ func TestWalletReferralStripeZeroPaymentRequiresExplicitCompletedAmount(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			router, keys := walletWebhookFixture(t)
 			tradeNo := "stripe-zero-payment"
+			sessionID := "cs_" + tradeNo
 			if tc.subscription {
+				tradeNo = stripeTradeNo(sessionID)
 				require.NoError(t, model.DB.Create(&model.SubscriptionOrder{UserId: 902, PlanId: 1, TradeNo: tradeNo, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending}).Error)
 			} else {
 				walletWebhookOrder(t, model.PaymentProviderStripe, tradeNo)
 			}
-			object := map[string]any{"mode": "payment", "payment_link": nil, "status": tc.status, "payment_status": tc.paymentStatus, "client_reference_id": tradeNo, "amount_total": tc.amount, "currency": "usd"}
+			object := map[string]any{"mode": "payment", "payment_link": nil, "status": tc.status, "payment_status": tc.paymentStatus, "id": sessionID, "amount_total": tc.amount, "currency": "usd"}
 			if tc.subscription {
 				object["mode"] = "subscription"
 			}
@@ -4423,7 +4597,7 @@ func TestWalletStripeDispatchTransactionFailureRemainsRetryable(t *testing.T) {
 					"data": map[string]any{"object": map[string]any{
 						"mode": source.mode, "payment_link": source.paymentLink,
 						"status": "complete", "payment_status": "paid",
-						"client_reference_id": order.TradeNo, "customer": "cus_fixture",
+						"id": "cs_" + order.TradeNo, "customer": "cus_fixture",
 						"currency": "usd", "amount_total": 10000,
 					}},
 				}
@@ -4510,6 +4684,8 @@ func TestWalletSharedSubscriptionCallbacksPreserveRetryableFailures(t *testing.T
 				order := model.SubscriptionOrder{UserId: 902, PlanId: plan.Id, Money: 100, TradeNo: "subscription-original-event", PaymentMethod: source.provider, PaymentProvider: source.provider, Status: common.TopUpStatusPending}
 				if source.provider == model.PaymentProviderWaffoPancake {
 					order.TradeNo = "WAFFO_PANCAKE_SUB-original-event"
+				} else if source.provider == model.PaymentProviderStripe {
+					order.TradeNo = stripeTradeNo("cs_subscription_original")
 				}
 				if fault == "wrong_provider" {
 					order.PaymentProvider, order.PaymentMethod = model.PaymentProviderCreem, model.PaymentMethodCreem
@@ -4548,7 +4724,13 @@ func TestWalletSharedSubscriptionCallbacksPreserveRetryableFailures(t *testing.T
 							return // The Pancake resolver succeeds before the locked read fails.
 						}
 						injected = true
-						tx.AddError(errors.New("isolated subscription database failure"))
+						cause := errors.New("isolated subscription database failure")
+						if source.provider == model.PaymentProviderStripe {
+							// The production DB translator wraps a public message
+							// alongside the original, retryable cause.
+							cause = errors.Join(common.NewMessage("Database error, please contact the administrator"), cause)
+						}
+						tx.AddError(cause)
 					}))
 					t.Cleanup(func() { assert.NoError(t, processor.Remove(callbackName)) })
 				} else if fault == "begin" {
@@ -4631,7 +4813,7 @@ func TestWalletTerminalNotificationsRetryDatabaseFailures(t *testing.T) {
 			t.Run(tc.name+"/"+fault, func(t *testing.T) {
 				router, keys := walletWebhookFixture(t)
 				order := walletWebhookOrder(t, tc.provider, "terminal-retry")
-				payload := map[string]any{"id": "evt_terminal", "object": "event", "type": tc.eventType, "data": map[string]any{"object": map[string]any{"mode": "payment", "status": "complete", "payment_status": "unpaid", "payment_link": nil, "client_reference_id": order.TradeNo}}}
+				payload := map[string]any{"id": "evt_terminal", "object": "event", "type": tc.eventType, "data": map[string]any{"object": map[string]any{"mode": "payment", "status": "complete", "payment_status": "unpaid", "payment_link": nil, "id": "cs_" + order.TradeNo}}}
 				if tc.name == "stripe_expired" {
 					payload["data"].(map[string]any)["object"].(map[string]any)["status"] = "expired"
 				}
@@ -4731,7 +4913,7 @@ func TestWalletTerminalNotificationsAcknowledgeUnrelatedAndFinalOrders(t *testin
 				if state == "unknown_order" {
 					tradeNo = "absent-terminal-order"
 				}
-				payload := map[string]any{"id": "evt_terminal_ack", "object": "event", "type": tc.eventType, "data": map[string]any{"object": map[string]any{"mode": "payment", "status": "complete", "payment_status": "unpaid", "payment_link": nil, "client_reference_id": tradeNo}}}
+				payload := map[string]any{"id": "evt_terminal_ack", "object": "event", "type": tc.eventType, "data": map[string]any{"object": map[string]any{"mode": "payment", "status": "complete", "payment_status": "unpaid", "payment_link": nil, "id": "cs_" + tradeNo}}}
 				if tc.name == "stripe_expired" {
 					payload["data"].(map[string]any)["object"].(map[string]any)["status"] = "expired"
 				}
@@ -4766,7 +4948,7 @@ func TestWalletExpirySharedHelperPreservesSubscriptionCallers(t *testing.T) {
 			t.Run(caller+"/"+fault, func(t *testing.T) {
 				router, keys := walletWebhookFixture(t)
 				if caller == "stripe_subscription" {
-					order := model.SubscriptionOrder{UserId: 902, PlanId: 904, TradeNo: "subscription-expiry", PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}
+					order := model.SubscriptionOrder{UserId: 902, PlanId: 904, TradeNo: stripeTradeNo("cs_subscription_expiry"), PaymentProvider: model.PaymentProviderStripe, PaymentMethod: model.PaymentMethodStripe, Status: common.TopUpStatusPending}
 					require.NoError(t, model.DB.Create(&order).Error)
 				} else {
 					require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}))
@@ -4796,7 +4978,7 @@ func TestWalletExpirySharedHelperPreservesSubscriptionCallers(t *testing.T) {
 				}
 				recorder := httptest.NewRecorder()
 				if caller == "stripe_subscription" {
-					payload := map[string]any{"id": "evt_subscription_expiry", "object": "event", "type": "checkout.session.expired", "data": map[string]any{"object": map[string]any{"mode": "subscription", "status": "expired", "payment_status": "unpaid", "client_reference_id": "subscription-expiry"}}}
+					payload := map[string]any{"id": "evt_subscription_expiry", "object": "event", "type": "checkout.session.expired", "data": map[string]any{"object": map[string]any{"mode": "subscription", "status": "expired", "payment_status": "unpaid", "id": "cs_subscription_expiry"}}}
 					router.ServeHTTP(recorder, signedWalletWebhookRequest(t, keys, model.PaymentProviderStripe, payload))
 					assert.Empty(t, recorder.Body.String())
 				} else {
@@ -4965,6 +5147,17 @@ func TestWalletWebhookCredentialRemovalDuringBodyRead(t *testing.T) {
 	}
 }
 
+func stripeCheckoutFixtureLink(marker string) (string, error) {
+	common.OptionMapRWMutex.RLock()
+	config := stripeCheckoutConfigLocked()
+	common.OptionMapRWMutex.RUnlock()
+	checkout, err := config.createTopUpSession(marker, "", "", 1, "https://fixture.invalid/success", "https://fixture.invalid/cancel")
+	if err != nil {
+		return "", err
+	}
+	return checkout.URL, nil
+}
+
 func TestWalletStripeConcurrentCheckoutsKeepClientCredentialsIsolated(t *testing.T) {
 	originalBackend, originalKey := stripe.GetBackend(stripe.APIBackend), stripe.Key
 	originalSecret, originalPriceID := setting.StripeApiSecret, setting.StripePriceId
@@ -4980,7 +5173,7 @@ func TestWalletStripeConcurrentCheckoutsKeepClientCredentialsIsolated(t *testing
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		seen <- request.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{\"url\":\"https://checkout.stripe.test/wallet\"}"))
+		_, _ = w.Write([]byte("{\"id\":\"cs_client_fixture\",\"url\":\"https://checkout.stripe.test/wallet\"}"))
 	}))
 	defer server.Close()
 	stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{URL: stripe.String(server.URL), HTTPClient: server.Client(), MaxNetworkRetries: stripe.Int64(0), EnableTelemetry: stripe.Bool(false)}))
@@ -4993,7 +5186,7 @@ func TestWalletStripeConcurrentCheckoutsKeepClientCredentialsIsolated(t *testing
 	for i := range 2 {
 		go func() {
 			<-start
-			checkoutURL, err := genStripeLink(fmt.Sprintf("concurrent-wallet-%d", i), "", "", 1, "https://example.test/success", "https://example.test/cancel")
+			checkoutURL, err := stripeCheckoutFixtureLink(fmt.Sprintf("concurrent-wallet-%d", i))
 			results <- checkoutResult{url: checkoutURL, err: err}
 		}()
 	}
@@ -6067,7 +6260,7 @@ func TestWalletStripeProductQuantityQuoteAndFrozenCredit(t *testing.T) {
 				assert.Equal(t, "line_items", request.Form.Get("expand[0]"))
 				assert.Equal(t, "true", request.Form.Get("allow_promotion_codes"))
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = fmt.Fprintf(w, `{"id":"cs_quantity_fixture","object":"checkout.session","mode":"payment","status":"open","livemode":false,"client_reference_id":%q,"line_items":{"data":[{"price":{"id":"price_fixture"},"quantity":1,"amount_total":0}]},"url":"https://checkout.example.invalid/quantity"}`, request.Form.Get("client_reference_id"))
+				_, _ = fmt.Fprintf(w, `{"id":"cs_quantity_fixture","object":"checkout.session","mode":"payment","status":"open","livemode":false,"metadata":{"new_api_wallet_order":%q},"line_items":{"data":[{"price":{"id":"price_fixture"},"quantity":1,"amount_total":0}]},"url":"https://checkout.example.invalid/quantity"}`, request.Form.Get("metadata[new_api_wallet_order]"))
 			}))
 			defer server.Close()
 			stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{URL: stripe.String(server.URL), HTTPClient: server.Client(), MaxNetworkRetries: stripe.Int64(0), EnableTelemetry: stripe.Bool(false)}))
@@ -6094,7 +6287,7 @@ func TestWalletStripeProductQuantityQuoteAndFrozenCredit(t *testing.T) {
 			assert.Equal(t, credit, *orders[0].CreditedQuota)
 			for range 2 {
 				callback := httptest.NewRecorder()
-				router.ServeHTTP(callback, walletWebhookRequest(t, keys, model.PaymentProviderStripe, orders[0].TradeNo, "250", true))
+				router.ServeHTTP(callback, stripeCheckoutPaymentRequest(t, keys, "cs_quantity_fixture", "", 250))
 				assert.Equal(t, http.StatusOK, callback.Code)
 			}
 			var invitee, inviter model.User
@@ -6182,7 +6375,11 @@ func TestWalletCheckoutRequiresWebhookCredentialBeforeCreatingOrder(t *testing.T
 					require.Equal(t, 1000, *orders[0].CreditedQuota)
 					for range 2 {
 						callback := httptest.NewRecorder()
-						router.ServeHTTP(callback, walletWebhookRequest(t, keys, channel.provider, orders[0].TradeNo, "10000", true))
+						if channel.provider == model.PaymentProviderStripe {
+							router.ServeHTTP(callback, stripeCheckoutPaymentRequest(t, keys, "checkout_fixture", "", 10000))
+						} else {
+							router.ServeHTTP(callback, walletWebhookRequest(t, keys, channel.provider, orders[0].TradeNo, "10000", true))
+						}
 						require.Equal(t, http.StatusOK, callback.Code)
 					}
 					require.NoError(t, model.DB.First(&orders[0], orders[0].Id).Error)
@@ -6261,7 +6458,7 @@ func TestWalletStripeQuoteUsesCheckoutCreditRounding(t *testing.T) {
 			assert.Equal(t, 2833330, *orders[0].CreditedQuota, "preserve the existing Stripe float multiplication and final integer rounding")
 			for range 2 {
 				callback := httptest.NewRecorder()
-				router.ServeHTTP(callback, walletWebhookRequest(t, keys, model.PaymentProviderStripe, orders[0].TradeNo, "4250", true))
+				router.ServeHTTP(callback, stripeCheckoutPaymentRequest(t, keys, "cs_rounding_fixture", "", 4250))
 				assert.Equal(t, http.StatusOK, callback.Code)
 			}
 			var invitee, inviter model.User
@@ -7639,7 +7836,7 @@ func TestWalletPricingReadersSynchronizeWithSaveAndReload(t *testing.T) {
 							value = request.URL.Host
 						}
 						checkoutURL := "https://checkout.example.invalid/payment?" + url.Values{"observed": {value}}.Encode()
-						body, err := common.Marshal(map[string]string{"url": checkoutURL, "checkout_url": checkoutURL})
+						body, err := common.Marshal(map[string]string{"id": "cs_reader", "url": checkoutURL, "checkout_url": checkoutURL})
 						if err != nil {
 							return nil, err
 						}
@@ -7723,7 +7920,7 @@ func TestWalletPricingReadersSynchronizeWithSaveAndReload(t *testing.T) {
 						var checkoutURL string
 						var err error
 						if strings.HasPrefix(scenario.reader, "stripe_") {
-							checkoutURL, err = genStripeLink("reader-fixture", "", "", 1, "https://fixture.invalid/success", "https://fixture.invalid/cancel")
+							checkoutURL, err = stripeCheckoutFixtureLink("reader-fixture")
 						} else {
 							checkoutURL, err = genCreemLink(t.Context(), "reader-fixture", &CreemProduct{ProductId: "prod_fixture"}, "", "")
 						}
@@ -10348,11 +10545,11 @@ func TestWalletStripeCheckoutDoesNotFollowRedirects(t *testing.T) {
 					return
 				}
 				assert.True(t, request.Header.Get("Authorization") == "Bearer "+setting.StripeApiSecret)
-				observed <- request.Form.Get("client_reference_id")
+				observed <- request.Form.Get("metadata[new_api_wallet_order]")
 				w.Header().Set("Location", destination.URL+"/forwarded")
 				w.WriteHeader(status)
 				if status == http.StatusTemporaryRedirect {
-					_, _ = fmt.Fprintf(w, `{"object":"checkout.session","client_reference_id":%q,"url":"https://checkout.example.invalid/forwarded"}`, request.Form.Get("client_reference_id"))
+					_, _ = fmt.Fprintf(w, `{"id":"cs_forwarded","object":"checkout.session","metadata":{"new_api_wallet_order":%q},"url":"https://checkout.example.invalid/forwarded"}`, request.Form.Get("metadata[new_api_wallet_order]"))
 				}
 			}))
 			defer provider.Close()
@@ -10365,13 +10562,14 @@ func TestWalletStripeCheckoutDoesNotFollowRedirects(t *testing.T) {
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, request)
-			var tradeNo string
+			var marker string
 			select {
-			case tradeNo = <-observed:
+			case marker = <-observed:
 			default:
 				t.Fatal("original Stripe checkout was not requested")
 			}
-			require.NotEmpty(t, tradeNo)
+			require.NotEmpty(t, marker)
+			tradeNo := stripeWalletTradeNo(marker)
 			assert.Zero(t, forwarded.Load(), "Stripe wallet checkout must not follow HTTPS-to-HTTP redirects")
 			assert.Zero(t, leakedCredential.Load(), "redirect destination must not receive the merchant Authorization header")
 			assert.Nil(t, providerClient.CheckRedirect, "wallet redirect policy must not mutate the shared SDK client")
@@ -10391,7 +10589,7 @@ func TestWalletStripeCheckoutDoesNotFollowRedirects(t *testing.T) {
 			assert.Equal(t, -10, buyer.Quota)
 			for range 2 {
 				callback := httptest.NewRecorder()
-				router.ServeHTTP(callback, walletWebhookRequest(t, keys, model.PaymentProviderStripe, tradeNo, "9000", true))
+				router.ServeHTTP(callback, stripeCheckoutPaymentRequest(t, keys, "cs_redirect_recovery", marker, 9000))
 				assert.Equal(t, http.StatusOK, callback.Code)
 			}
 			require.NoError(t, model.DB.First(&buyer, 902).Error)

@@ -776,12 +776,25 @@ func setupInvitationRegistrationController(t *testing.T) model.User {
 }
 
 func TestInvitationPasswordRegistrationEnforcesServerRelationshipAndRewards(t *testing.T) {
-	for _, scenario := range []string{"valid", "invalid code", "disabled inviter", "deleted inviter", "no compliance", "paused", "fixed rewards disabled", "lookup failure"} {
+	for _, scenario := range []string{"valid", "verified email", "expired email code", "invalid code", "disabled inviter", "deleted inviter", "no compliance", "paused", "fixed rewards disabled", "lookup failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			inviter := setupInvitationRegistrationController(t)
 			code := inviter.AffCode
+			const email = "invitee@example.org"
+			const verificationCode = "23ab67"
 			expectedQuota, expectedReward, expectedRate, expectedInviter := 50, 40, 1000, inviter.Id
 			switch scenario {
+			case "verified email", "expired email code":
+				common.EmailVerificationEnabled = true
+				previousMinutes := common.VerificationValidMinutes
+				common.RegisterVerificationCodeWithKey(email, verificationCode, common.EmailVerificationPurpose)
+				if scenario == "expired email code" {
+					common.VerificationValidMinutes = 0
+				}
+				t.Cleanup(func() {
+					common.VerificationValidMinutes = previousMinutes
+					common.DeleteKey(email, common.EmailVerificationPurpose)
+				})
 			case "invalid code":
 				code = "missing-code"
 				expectedQuota, expectedReward, expectedRate, expectedInviter = 20, 0, 0, 0
@@ -810,6 +823,7 @@ func TestInvitationPasswordRegistrationEnforcesServerRelationshipAndRewards(t *t
 			}
 			request, err := common.Marshal(map[string]any{
 				"username": "invitee-user", "password": "test-password-12345", "aff_code": code,
+				"email": " Invitee@Example.org ", "verification_code": verificationCode,
 				"inviter_id": 999999, "created_at": 1, "referral_rate_bps": 10000, "referral_expires_at": 9999999999,
 				"aff_quota": 999999, "aff_history_quota": 999999, "quota": 999999,
 			})
@@ -822,15 +836,26 @@ func TestInvitationPasswordRegistrationEnforcesServerRelationshipAndRewards(t *t
 				Success bool `json:"success"`
 			}
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
-			assert.Equal(t, scenario != "lookup failure", body.Success, response.Body.String())
-			if scenario == "lookup failure" {
+			rejected := scenario == "lookup failure" || scenario == "expired email code"
+			require.Equal(t, !rejected, body.Success, response.Body.String())
+			if rejected {
 				var count int64
 				require.NoError(t, model.DB.Model(&model.User{}).Where("username = ?", "invitee-user").Count(&count).Error)
 				assert.Zero(t, count)
+				var owner model.User
+				require.NoError(t, model.DB.First(&owner, inviter.Id).Error)
+				assert.Equal(t, inviter.AffQuota, owner.AffQuota)
+				assert.Equal(t, inviter.AffHistoryQuota, owner.AffHistoryQuota)
 				return
 			}
 			var registered model.User
 			require.NoError(t, model.DB.Where("username = ?", "invitee-user").First(&registered).Error)
+			if scenario == "verified email" {
+				assert.Equal(t, email, registered.Email)
+				assert.False(t, common.VerifyCodeWithKey(email, verificationCode, common.EmailVerificationPurpose))
+			} else {
+				assert.Empty(t, registered.Email, "unverified registration must not bind a submitted address")
+			}
 			assert.Equal(t, expectedQuota, registered.Quota)
 			assert.Equal(t, expectedInviter, registered.InviterId)
 			assert.Equal(t, expectedRate, registered.ReferralRateBPS)

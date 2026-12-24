@@ -1396,9 +1396,10 @@ func TestPaymentOptionPersistenceAcrossDatabases(t *testing.T) {
 						}
 					}
 					if boundary == "create" || boundary == "save" || boundary == "first_save" {
-						if dialect != "sqlite" {
-							assert.ErrorContains(t, err, "payment option write rejected")
-						}
+						assert.EqualError(t, err, databaseErrorMessage.Error())
+						var dbErr *databaseError
+						require.ErrorAs(t, err, &dbErr)
+						assert.ErrorContains(t, dbErr.cause, "payment option write rejected")
 						statement := "DROP TRIGGER payment_option_failure"
 						if dialect == "postgres" {
 							statement += " ON options"

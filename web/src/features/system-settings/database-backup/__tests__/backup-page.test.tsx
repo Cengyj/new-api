@@ -31,6 +31,7 @@ import i18next from 'i18next'
 import { toast } from 'sonner'
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 
+import { SidebarInset } from '@/components/ui/sidebar'
 import zhLocale from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 import { formatBytes, formatNumber, formatTimestampToDate } from '@/lib/format'
@@ -1423,7 +1424,11 @@ it.each([
       },
     })
     const post = vi.spyOn(api, 'post')
-    const client = await renderBackupView(<DatabaseBackupPage />)
+    const client = await renderBackupView(
+      <SidebarInset>
+        <DatabaseBackupPage />
+      </SidebarInset>
+    )
     const tasksTab = await screen.findByRole('tab', { name: /^Backup logs/ })
     const historyTab = screen.getByRole('tab', {
       name: /^Cloud backup history/,
@@ -1454,7 +1459,9 @@ it.each([
     expect(tasksPanel).toBeVisible()
     const progress = screen.getByLabelText('Backup task progress')
     const pagination = screen.getByRole('navigation', { name: 'Page' })
-    const pageFooter = screen.getByRole('main').lastElementChild
+    const page = screen.getByRole('main').firstElementChild
+    expect(page).toContainElement(tasksPanel)
+    const pageFooter = page?.lastElementChild
     expect(pageFooter).not.toContainElement(pagination)
     expect(tasksPanel).toContainElement(pagination)
     expect(progress).toHaveClass('min-h-104', 'grow', 'flex', 'flex-col')

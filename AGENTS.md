@@ -5,9 +5,9 @@ Keep replies to what the task needs; leave out unrequested asides and suggestion
 ## Custom Repository and Current Version
 
 - Custom repository: [Cengyj/new-api](https://github.com/Cengyj/new-api); upstream: [QuantumNous/new-api](https://github.com/QuantumNous/new-api).
-- Current source version: the custom build with official `v1.0.0-rc.52` merged, at upstream commit `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`, retaining invitation recharge rebates and subsequent local improvements.
-- Retained custom behavior includes transactional recharge rebates, durable idempotent reward transfers, payment recovery and callback validation, wallet/auth cache coordination, atomic payment configuration, and account-aware frontend requests. The rc.52 integration adopts the independent `pluginkit/` module, upstream authentication/relay fixes, and model-square ordering/cache-price changes.
-- The rc.52 follow-up review also preserves a consistent model-square configuration snapshot and legacy Unicode email identity matching across supported databases.
+- Current source version: the custom build with official `v1.0.0-rc.53` merged, at upstream commit `0143253591179419b6a1a374ee8e350018dd6c66`, retaining invitation recharge rebates and subsequent local improvements.
+- Retained custom behavior includes transactional recharge rebates, durable idempotent reward transfers, payment recovery and callback validation, wallet/auth cache coordination, atomic payment configuration, and account-aware frontend requests. The rc.53 integration preserves literal group names in filters, gates account mail, tracks low-quota reminders using settled wallet balances, and validates Stripe payments against Checkout sessions.
+- Keep model-square configuration consistent within a response and preserve legacy Unicode email identity matching across databases. Build the host, web frontend, and independent modules including `pluginkit/` from the same revision.
 - Always state the currently merged upstream release and custom-build status in delivery summaries and release descriptions. Keep this section, `VERSION`, and the custom-version notes in `README.md` and `README.zh_CN.md` synchronized on future upgrades; preserve the build's custom suffix and source-commit provenance.
 - Source integration does not imply that an image has been published or deployed. Record those states separately, and preserve the upstream new-api and QuantumNous identity and attribution.
 
@@ -17,7 +17,7 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 
 ## Tech Stack
 
-- **Backend**: Go 1.26 for the root module and `tokenkit/`, Go 1.25.1 for `relaykit/` and `pluginkit/` (see each module’s `go.mod`), Gin web framework, GORM v2 ORM
+- **Backend**: Go 1.26 for the root module, `tokenkit/`, and `pluginkit/`, Go 1.25.1 for `relaykit/` (see each module’s `go.mod`), Gin web framework, GORM v2 ORM
 - **Frontend**: React 19, TypeScript, Rsbuild 2, TanStack Router/Query/Table, Zustand, Base UI, Tailwind CSS 4
 - **Databases**: SQLite, MySQL, PostgreSQL for the primary database (all three must be supported); a separately configured log database also supports ClickHouse
 - **Cache**: Redis (go-redis) + in-memory cache

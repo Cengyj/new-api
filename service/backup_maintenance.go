@@ -216,6 +216,7 @@ func clearDatabaseRestoreCaches(ctx context.Context) error {
 		return err
 	}
 	common.ClearVerificationCodesAfterRestore()
+	model.ClearWalletQuotaRemindersAfterRestore()
 	perfmetrics.ResetAfterRestore()
 	model.InvalidatePricingCache()
 	ResetProxyClientCache()

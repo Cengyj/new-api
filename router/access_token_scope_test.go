@@ -741,6 +741,10 @@ func TestWalletPaymentRoutesVerifySignaturesAndSettleOnce(t *testing.T) {
 				method = "alipay"
 			}
 			order := model.TopUp{UserId: buyer.Id, TradeNo: name, Amount: 100, Money: money, PaymentMethod: method, PaymentProvider: tc.provider, Status: common.TopUpStatusPending, CreditedQuota: &credit}
+			if tc.provider == model.PaymentProviderStripe {
+				key := fmt.Sprintf("stripe_%x", common.Sha256Raw([]byte("cs_route_fixture"))[:16])
+				order.StripeSessionKey = &key
+			}
 			if tc.provider == model.PaymentProviderCreem {
 				order.Amount = 1000
 			}
@@ -904,7 +908,7 @@ func TestWalletPaymentRoutesVerifySignaturesAndSettleOnce(t *testing.T) {
 							wantStatus = http.StatusUnauthorized
 						}
 					case "cross-channel":
-						if tc.provider == model.PaymentProviderStripe || tc.provider == model.PaymentProviderCreem {
+						if tc.provider == model.PaymentProviderCreem {
 							wantStatus = http.StatusInternalServerError
 						}
 					case "oversized-body":
@@ -1078,6 +1082,8 @@ func signedPaymentRouteRequest(t *testing.T, keys *waffoutils.KeyPair, provider,
 		}
 		if variant == "wrong-binding" {
 			object["payment_link"] = "plink_other"
+		} else if variant == "cross-channel" {
+			object["id"] = "cs_foreign_route_fixture"
 		}
 		payload = map[string]any{"id": "evt_route_fixture", "object": "event", "type": eventType, "data": map[string]any{"object": object}}
 	case model.PaymentProviderCreem:

@@ -351,6 +351,7 @@ func validateTopUpPaymentAmount(amount float64) error {
 // "data": text} shape. When err is or wraps a *common.Message, the response
 // also carries message_key and message_params for the web console.
 func paymentError(c *gin.Context, err error) {
+	err = common.PublicError(err)
 	// Request audits must not infer business success from the legacy HTTP 200.
 	body := gin.H{"success": false, "message": "error", "data": err.Error()}
 	var message *common.Message

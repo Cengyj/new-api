@@ -26,6 +26,7 @@ const (
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
 var batchFlushMu sync.Mutex
+var batchFlushRevision uint64
 var batchFlushID string
 var batchFlushStores []map[int]int
 
@@ -66,6 +67,16 @@ func addNewRecord(type_ int, id int, value int) {
 	batchUpdateStores[type_][id] = sum
 }
 
+func pendingBatchUpdateDelta(type_ int, id int) int {
+	if !common.BatchUpdateEnabled {
+		return 0
+	}
+	batchUpdateLocks[type_].Lock()
+	delta := batchUpdateStores[type_][id]
+	batchUpdateLocks[type_].Unlock()
+	return delta
+}
+
 func batchUpdate() {
 	if err := FlushBatchUpdates(context.Background()); err != nil {
 		common.SysError(common.LogText("failed to flush batched database writes: %s", err))
@@ -92,6 +103,7 @@ func FlushBatchUpdates(ctx context.Context) error {
 			}
 			batchFlushStores, batchFlushID = stores, uuid.NewString()
 		}
+		batchFlushRevision++
 		err := CommitBufferedWrites(ctx, batchFlushID, func(tx *gorm.DB) error {
 			for id, quota := range batchFlushStores[BatchUpdateTypeTokenQuota] {
 				if err := tx.Model(&Token{}).Where("id = ?", id).Updates(map[string]any{

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,6 @@ import (
 	"github.com/stripe/stripe-go/v81"
 	"github.com/stripe/stripe-go/v81/checkout/session"
 	"github.com/stripe/stripe-go/v81/webhook"
-	"github.com/thanhpk/randstr"
 	"gorm.io/gorm"
 )
 
@@ -141,8 +141,10 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		return
 	}
 
-	reference := fmt.Sprintf("new-api-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
-	referenceId := "ref_" + common.Sha1([]byte(reference))
+	// Persist the credit before contacting Stripe. Only a one-way digest of
+	// this server-generated correlation value is visible as the order number.
+	marker := rand.Text()
+	referenceId := stripeWalletTradeNo(marker)
 	apiSecret := checkoutConfig.apiSecret
 	if !strings.HasPrefix(apiSecret, "sk_") && !strings.HasPrefix(apiSecret, "rk_") {
 		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create Checkout Session user_id=%d trade_no=%s amount=%d error=%q", id, referenceId, req.Amount, "invalid Stripe API key"))
@@ -167,7 +169,10 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		paymentOrderCreateError(c, referenceId, err)
 		return
 	}
-	payLink, err := checkoutConfig.link(referenceId, user.StripeCustomer, user.Email, req.Amount, successURL, cancelURL)
+	checkout, err := checkoutConfig.createTopUpSession(marker, user.StripeCustomer, user.Email, req.Amount, successURL, cancelURL)
+	if err == nil {
+		err = model.BindStripeCheckoutSession(referenceId, stripeTradeNo(checkout.ID))
+	}
 	if err != nil {
 		knownRejection := false
 		if stripeCheckoutRejected(err) {
@@ -192,7 +197,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 	c.JSON(http.StatusOK, gin.H{
 		"message": "success",
 		"data": gin.H{
-			"pay_link": payLink,
+			"pay_link": checkout.URL,
 			"order_id": referenceId,
 		},
 	})
@@ -227,7 +232,7 @@ func StripeWebhook(c *gin.Context) {
 	common.OptionMapRWMutex.RLock()
 	secret := setting.StripeWebhookSecret
 	enabled := isStripeWebhookEnabled()
-	walletOnly := !isStripeTopUpEnabled()
+	walletDelisted := !isStripeTopUpEnabled()
 	common.OptionMapRWMutex.RUnlock()
 	if !enabled || strings.TrimSpace(secret) == "" {
 		logger.LogWarn(ctx, common.LogText("Stripe webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.URL.Path, c.ClientIP()))
@@ -256,7 +261,7 @@ func StripeWebhook(c *gin.Context) {
 
 	callerIp := c.ClientIP()
 	logger.LogInfo(ctx, common.LogText("Stripe webhook signature verified event_type=%s client_ip=%s path=%q", string(event.Type), callerIp, c.Request.URL.Path))
-	var handle func(context.Context, stripe.Event, string) error
+	var handle func(context.Context, stripe.Event, string, string) error
 	switch event.Type {
 	case stripe.EventTypeCheckoutSessionCompleted:
 		handle = sessionCompleted
@@ -275,24 +280,48 @@ func StripeWebhook(c *gin.Context) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-	if walletOnly && !requireIssuedWalletOrder(c, event.GetObjectValue("client_reference_id"), model.PaymentProviderStripe) {
+	// A Stripe signature does not make a payer-supplied client_reference_id
+	// authoritative. Use the server-created session for every event type.
+	sessionID, _ := event.Data.Object["id"].(string)
+	tradeNo := stripeTradeNo(sessionID)
+	if tradeNo == "" {
+		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-	if err := handle(ctx, event, callerIp); err != nil {
+	if !isStripeCheckoutEvent(ctx, event) {
+		c.Status(http.StatusOK)
+		return
+	}
+	// Subscriptions use a plan-specific Price. Delisting the wallet Price
+	// must not prevent fulfillment of an already issued subscription.
+	if event.GetObjectValue("mode") == string(stripe.CheckoutSessionModePayment) {
+		tradeNo, err = resolveStripeWalletOrder(event, tradeNo)
+		if errors.Is(err, model.ErrStripeSessionMismatch) || errors.Is(err, gorm.ErrRecordNotFound) {
+			logger.LogWarn(ctx, common.LogText("Stripe wallet event ignored reason=unbound_checkout event_type=%s", string(event.Type)))
+			if walletDelisted {
+				c.AbortWithStatus(http.StatusForbidden)
+				return
+			}
+			c.Status(http.StatusOK)
+			return
+		}
+		if err != nil {
+			logger.LogError(ctx, common.LogText("Stripe wallet session lookup failed event_type=%s error_type=%T", string(event.Type), err))
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		if !requireIssuedWalletOrder(c, tradeNo, model.PaymentProviderStripe) {
+			return
+		}
+	}
+	if err := handle(ctx, event, tradeNo, callerIp); err != nil {
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 	c.Status(http.StatusOK)
 }
 
-func sessionCompleted(ctx context.Context, event stripe.Event, callerIp string) error {
-	referenceId := event.GetObjectValue("client_reference_id")
-	status := event.GetObjectValue("status")
-	if "complete" != status {
-		logger.LogWarn(ctx, common.LogText("Stripe checkout.completed has unexpected status, ignored trade_no=%s status=%s client_ip=%s", referenceId, status, callerIp))
-		return nil
-	}
-
+func sessionCompleted(ctx context.Context, event stripe.Event, referenceId, callerIp string) error {
 	paymentStatus := event.GetObjectValue("payment_status")
 	if paymentStatus != "paid" && paymentStatus != "no_payment_required" {
 		logger.LogInfo(ctx, common.LogText("Stripe Checkout payment not completed, waiting for async result trade_no=%s payment_status=%s client_ip=%s", referenceId, paymentStatus, callerIp))
@@ -303,23 +332,17 @@ func sessionCompleted(ctx context.Context, event stripe.Event, callerIp string) 
 
 // sessionAsyncPaymentSucceeded handles delayed payment methods that confirm
 // payment after checkout completes. The signed event remains the payment proof.
-func sessionAsyncPaymentSucceeded(ctx context.Context, event stripe.Event, callerIp string) error {
-	referenceId := event.GetObjectValue("client_reference_id")
+func sessionAsyncPaymentSucceeded(ctx context.Context, event stripe.Event, referenceId, callerIp string) error {
 	logger.LogInfo(ctx, common.LogText("Stripe async payment succeeded trade_no=%s client_ip=%s", referenceId, callerIp))
 	return fulfillOrder(ctx, event, referenceId, callerIp)
 }
 
 // sessionAsyncPaymentFailed marks orders as failed when delayed payment methods
 // ultimately fail (e.g. bank transfer not received, SEPA rejected).
-func sessionAsyncPaymentFailed(ctx context.Context, event stripe.Event, callerIp string) error {
-	referenceId := event.GetObjectValue("client_reference_id")
+func sessionAsyncPaymentFailed(ctx context.Context, event stripe.Event, referenceId, callerIp string) error {
 	logger.LogWarn(ctx, common.LogText("Stripe async payment failed trade_no=%s client_ip=%s", referenceId, callerIp))
 
-	if len(referenceId) == 0 {
-		logger.LogWarn(ctx, common.LogText("Stripe async payment failed event missing order number client_ip=%s", callerIp))
-		return nil
-	}
-	if !isStripeWalletCheckout(ctx, event) {
+	if event.GetObjectValue("mode") != string(stripe.CheckoutSessionModePayment) {
 		return nil
 	}
 
@@ -360,11 +383,6 @@ func sessionAsyncPaymentFailed(ctx context.Context, event stripe.Event, callerIp
 
 // fulfillOrder is the shared logic for crediting quota after payment is confirmed.
 func fulfillOrder(ctx context.Context, event stripe.Event, referenceId, callerIp string) error {
-	if len(referenceId) == 0 {
-		logger.LogWarn(ctx, common.LogText("Stripe order completion missing order number client_ip=%s", callerIp))
-		return errors.New("missing payment order number")
-	}
-
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
 	// Checkout normally sends a nullable ID. Keep an expanded customer's
@@ -373,37 +391,27 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId, callerIp
 	if expanded, ok := event.Data.Object["customer"].(map[string]any); ok {
 		customerId, _ = expanded["id"].(string)
 	}
-	payload := map[string]any{
-		"customer":     customerId,
-		"amount_total": event.GetObjectValue("amount_total"),
-		"currency":     strings.ToUpper(event.GetObjectValue("currency")),
-		"event_type":   string(event.Type),
-	}
 	zeroCheckout := event.GetObjectValue("payment_status") == "no_payment_required"
-	if zeroCheckout {
-		// The new zero-payment branch applies only to wallet orders. Existing
-		// subscription completion rules remain in their original paid branch.
-		var count int64
-		if err := model.DB.Model(&model.SubscriptionOrder{}).Where("trade_no = ?", referenceId).Count(&count).Error; err != nil {
-			return err
-		}
-		if count > 0 {
+	if event.GetObjectValue("mode") == string(stripe.CheckoutSessionModeSubscription) {
+		// Only wallet checkouts support the zero-payment branch.
+		if zeroCheckout {
 			return nil
 		}
-	} else if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err == nil {
-		logger.LogInfo(ctx, common.LogText("Stripe subscription order processed trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
-		return nil
-	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-		logger.LogError(ctx, common.LogText("Stripe subscription order processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
-		// Neither a dispatch failure nor a lost commit reply proves completion.
-		// Retry the original event without changing known business rejections.
-		if isStripeWalletCheckout(ctx, event) || shouldRetryStripeSubscriptionEvent(event, err) {
-			return err
+		payload := map[string]any{
+			"customer":     customerId,
+			"amount_total": event.GetObjectValue("amount_total"),
+			"currency":     strings.ToUpper(event.GetObjectValue("currency")),
+			"event_type":   string(event.Type),
 		}
-		return nil
-	}
-
-	if !isStripeWalletCheckout(ctx, event) {
+		err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, "")
+		if err == nil {
+			logger.LogInfo(ctx, common.LogText("Stripe subscription order processed trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
+		} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+			logger.LogError(ctx, common.LogText("Stripe subscription order processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
+			if shouldRetryStripeSubscriptionEvent(err) {
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -428,34 +436,19 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId, callerIp
 	return nil
 }
 
-func sessionExpired(ctx context.Context, event stripe.Event, _ string) error {
-	referenceId := event.GetObjectValue("client_reference_id")
-	status := event.GetObjectValue("status")
-	if "expired" != status {
-		logger.LogWarn(ctx, common.LogText("Stripe checkout.expired has unexpected status, ignored trade_no=%s status=%s", referenceId, status))
-		return nil
-	}
-
-	if len(referenceId) == 0 {
-		logger.LogWarn(ctx, common.LogText("Stripe checkout.expired missing order number"))
-		return nil
-	}
-
-	// Subscription order expiration
+func sessionExpired(ctx context.Context, event stripe.Event, referenceId, _ string) error {
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	if err := model.ExpireSubscriptionOrder(referenceId, model.PaymentProviderStripe); err == nil {
-		logger.LogInfo(ctx, common.LogText("Stripe subscription order expired trade_no=%s", referenceId))
-		return nil
-	} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-		logger.LogError(ctx, common.LogText("Stripe subscription order expiry processing failed trade_no=%s error=%q", referenceId, err.Error()))
-		if isStripeWalletCheckout(ctx, event) || shouldRetryStripeSubscriptionEvent(event, err) {
-			return err
+	if event.GetObjectValue("mode") == string(stripe.CheckoutSessionModeSubscription) {
+		err := model.ExpireSubscriptionOrder(referenceId, model.PaymentProviderStripe)
+		if err == nil {
+			logger.LogInfo(ctx, common.LogText("Stripe subscription order expired trade_no=%s", referenceId))
+		} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+			logger.LogError(ctx, common.LogText("Stripe subscription order expiry processing failed trade_no=%s error=%q", referenceId, err.Error()))
+			if shouldRetryStripeSubscriptionEvent(err) {
+				return err
+			}
 		}
-		return nil
-	}
-
-	if !isStripeWalletCheckout(ctx, event) {
 		return nil
 	}
 	err := model.UpdatePendingTopUpStatus(referenceId, model.PaymentProviderStripe, common.TopUpStatusExpired)
@@ -475,18 +468,73 @@ func sessionExpired(ctx context.Context, event stripe.Event, _ string) error {
 	return nil
 }
 
-// Wallet checkouts are API-created one-time sessions on the configured account;
-// genStripeLink does not send Stripe-Account. Payment Links and Connect-owned
-// sessions can carry another party's client_reference_id, so their valid
-// signatures alone cannot bind them to a local wallet order. Subscription
-// dispatch happens first and retains its existing rules.
-func isStripeWalletCheckout(ctx context.Context, event stripe.Event) bool {
+// Subscriptions use the session digest as their order number. Wallet orders
+// keep a stable public number while their separate session binding is pending.
+func stripeTradeNo(sessionID string) string {
+	if strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	return fmt.Sprintf("stripe_%x", common.Sha256Raw([]byte(sessionID))[:16])
+}
+
+const stripeWalletMetadataKey = "new_api_wallet_order"
+
+func stripeWalletTradeNo(marker string) string {
+	return fmt.Sprintf("ref_%x", common.Sha256Raw([]byte(marker))[:16])
+}
+
+// A verified webhook can arrive before the creation response, or after that
+// response was lost. Only the server-set metadata may recover an unbound
+// checkout. Once bound, neither a different session nor a changed marker can
+// redirect the payment. Legacy client references are never a fallback.
+func resolveStripeWalletOrder(event stripe.Event, sessionKey string) (string, error) {
+	metadata, ok := event.Data.Object["metadata"].(map[string]any)
+	if !ok && event.Data.Object["metadata"] != nil {
+		return "", model.ErrStripeSessionMismatch
+	}
+	marker, present := metadata[stripeWalletMetadataKey]
+	value, _ := marker.(string)
+	if present && strings.TrimSpace(value) == "" {
+		return "", model.ErrStripeSessionMismatch
+	}
+	tradeNo, err := model.GetStripeTopUpTradeNo(sessionKey)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// Upstream rc.53 used the session digest itself as the wallet order
+		// number. Keep that exact binding for existing upstream checkouts.
+		issued, lookupErr := model.GetTopUpByTradeNoWithError(sessionKey)
+		switch {
+		case lookupErr == nil:
+			if present || issued.PaymentProvider != model.PaymentProviderStripe {
+				return "", model.ErrStripeSessionMismatch
+			}
+			tradeNo = issued.TradeNo
+		case !errors.Is(lookupErr, gorm.ErrRecordNotFound):
+			return "", lookupErr
+		case !present:
+			return "", model.ErrStripeSessionMismatch
+		default:
+			tradeNo = stripeWalletTradeNo(value)
+		}
+		return tradeNo, model.BindStripeCheckoutSession(tradeNo, sessionKey)
+	}
+	if err == nil && present && tradeNo != stripeWalletTradeNo(value) {
+		return "", model.ErrStripeSessionMismatch
+	}
+	return tradeNo, err
+}
+
+// Both types of checkout are API-created sessions on this account.
+// Reject Payment Links and Connect-owned sessions before looking up an order.
+func isStripeCheckoutEvent(ctx context.Context, event stripe.Event) bool {
 	mode := event.GetObjectValue("mode")
 	hasPaymentLink := event.GetObjectValue("payment_link") != ""
 	hasSubscription := event.Data.Object["subscription"] != nil
 	connectedAccount := event.Account != ""
-	if mode != string(stripe.CheckoutSessionModePayment) || hasPaymentLink || hasSubscription || connectedAccount {
-		logger.LogWarn(ctx, common.LogText("Stripe wallet event ignored reason=checkout_source_mismatch trade_no=%s event_type=%s mode=%q payment_link=%t subscription=%t connected_account=%t", event.GetObjectValue("client_reference_id"), string(event.Type), mode, hasPaymentLink, hasSubscription, connectedAccount))
+	wallet := mode == string(stripe.CheckoutSessionModePayment)
+	subscription := mode == string(stripe.CheckoutSessionModeSubscription)
+	object := event.GetObjectValue("object")
+	if !wallet && !subscription || hasPaymentLink || wallet && hasSubscription || connectedAccount || object != "" && object != "checkout.session" {
+		logger.LogWarn(ctx, common.LogText("Stripe checkout event ignored reason=checkout_source_mismatch event_type=%s mode=%q payment_link=%t subscription=%t connected_account=%t", string(event.Type), mode, hasPaymentLink, hasSubscription, connectedAccount))
 		return false
 	}
 	// A delayed result follows completion. Don't let the event name override
@@ -495,29 +543,27 @@ func isStripeWalletCheckout(ctx context.Context, event stripe.Event) bool {
 	completeOrOmitted := status == "" || status == "complete"
 	consistent := true
 	switch event.Type {
+	case stripe.EventTypeCheckoutSessionCompleted:
+		consistent = status == "complete"
 	case stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded:
 		consistent = completeOrOmitted && (payment == "" || payment == "paid" || payment == "no_payment_required")
 	case stripe.EventTypeCheckoutSessionAsyncPaymentFailed:
 		consistent = completeOrOmitted && payment != "paid"
 	case stripe.EventTypeCheckoutSessionExpired:
-		consistent = payment != "paid"
+		consistent = status == "expired" && payment != "paid"
 	}
 	if !consistent {
-		logger.LogWarn(ctx, common.LogText("Stripe wallet event ignored reason=checkout_status_mismatch trade_no=%s event_type=%s", event.GetObjectValue("client_reference_id"), string(event.Type)))
+		logger.LogWarn(ctx, common.LogText("Stripe checkout event ignored reason=checkout_status_mismatch event_type=%s", string(event.Type)))
 	}
 	return consistent
 }
 
-// API-created subscription sessions need retryable completion/expiry failures
-// too. Preserve the existing ACK for known business refusals and other sources.
-func shouldRetryStripeSubscriptionEvent(event stripe.Event, err error) bool {
-	if err == nil || event.GetObjectValue("mode") != string(stripe.CheckoutSessionModeSubscription) ||
-		event.GetObjectValue("payment_link") != "" || event.Account != "" {
-		return false
-	}
-	var message *common.Message
-	return !errors.Is(err, model.ErrPaymentMethodMismatch) &&
-		!errors.Is(err, model.ErrSubscriptionOrderStatusInvalid) && !errors.As(err, &message)
+// A protected database failure also unwraps to a public Message. Only a
+// direct business rejection (such as the plan purchase limit) ends retries.
+func shouldRetryStripeSubscriptionEvent(err error) bool {
+	_, rejected := err.(*common.Message)
+	return !rejected && !errors.Is(err, model.ErrPaymentMethodMismatch) &&
+		!errors.Is(err, model.ErrSubscriptionOrderStatusInvalid)
 }
 
 // The SDK's error logger includes provider response bodies. Keep its configured
@@ -592,109 +638,95 @@ func (config stripeCheckoutConfig) redirectURLs(successURL, cancelURL string) (s
 	return successURL, cancelURL, nil
 }
 
-// genStripeLink generates a Stripe Checkout session URL for payment.
-// It creates a new checkout session with the specified parameters and returns the payment URL.
-//
-// Parameters:
-//   - referenceId: unique reference identifier for the transaction
-//   - customerId: existing Stripe customer ID (empty string if new customer)
-//   - email: customer email address for new customer creation
-//   - amount: quantity of units to purchase
-//   - successURL: custom URL to redirect after successful payment (empty for default)
-//   - cancelURL: custom URL to redirect when payment is canceled (empty for default)
-//
-// Returns the checkout session URL or an error if the session creation fails.
-func genStripeLink(referenceId string, customerId string, email string, amount int64, successURL string, cancelURL string) (string, error) {
-	common.OptionMapRWMutex.RLock()
-	config := stripeCheckoutConfigLocked()
-	common.OptionMapRWMutex.RUnlock()
-	successURL, cancelURL, err := config.redirectURLs(successURL, cancelURL)
-	if err != nil {
-		return "", err
-	}
-	return config.link(referenceId, customerId, email, amount, successURL, cancelURL)
-}
-
-func (config stripeCheckoutConfig) link(referenceId, customerId, email string, amount int64, successURL, cancelURL string) (string, error) {
-	priceID, apiSecret, allowPromotionCodes := config.priceID, config.apiSecret, config.allowPromotionCodes
+func (config stripeCheckoutConfig) createTopUpSession(marker, customerId, email string, amount int64, successURL, cancelURL string) (*stripe.CheckoutSession, error) {
 	params := &stripe.CheckoutSessionParams{
-		ClientReferenceID: stripe.String(referenceId),
-		SuccessURL:        stripe.String(successURL),
-		CancelURL:         stripe.String(cancelURL),
+		Metadata:   map[string]string{stripeWalletMetadataKey: marker},
+		SuccessURL: stripe.String(successURL),
+		CancelURL:  stripe.String(cancelURL),
 		LineItems: []*stripe.CheckoutSessionLineItemParams{
 			{
-				Price:    stripe.String(priceID),
+				Price:    stripe.String(config.priceID),
 				Quantity: stripe.Int64(amount),
 			},
 		},
 		Mode:                stripe.String(string(stripe.CheckoutSessionModePayment)),
-		AllowPromotionCodes: stripe.Bool(allowPromotionCodes),
+		AllowPromotionCodes: stripe.Bool(config.allowPromotionCodes),
 	}
+	return config.createSession(params, customerId, email)
+}
+
+func (config stripeCheckoutConfig) createSession(params *stripe.CheckoutSessionParams, customerId, email string) (*stripe.CheckoutSession, error) {
 	params.AddExpand("line_items")
+	wallet := *params.Mode == string(stripe.CheckoutSessionModePayment)
 
 	if "" == customerId {
 		if "" != email {
 			params.CustomerEmail = stripe.String(email)
 		}
 
-		params.CustomerCreation = stripe.String(string(stripe.CheckoutSessionCustomerCreationAlways))
+		if wallet {
+			params.CustomerCreation = stripe.String(string(stripe.CheckoutSessionCustomerCreationAlways))
+		}
 	} else {
 		params.Customer = stripe.String(customerId)
 	}
 
-	client := session.Client{B: stripeCheckoutBackend(), Key: apiSecret}
+	client := session.Client{B: stripeCheckoutBackend(), Key: config.apiSecret}
 	result, err := client.New(params)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	// With redirects disabled v81 can still decode a 3xx body as a session.
-	if result == nil || result.LastResponse == nil || result.LastResponse.StatusCode/100 != 2 {
-		return "", errors.New("Stripe did not confirm checkout creation")
+	if result == nil || strings.TrimSpace(result.ID) == "" || result.LastResponse == nil || result.LastResponse.StatusCode/100 != 2 {
+		return nil, errors.New("Stripe did not confirm checkout creation")
 	}
 	// The SDK ignores an error alongside a session and maps an omitted livemode
 	// to false. Validate what the endpoint actually returned against this key.
 	var wire struct {
-		Error             *common.RawMessage `json:"error"`
-		Livemode          *bool              `json:"livemode"`
-		ClientReferenceID common.RawMessage  `json:"client_reference_id"`
-		Customer          common.RawMessage  `json:"customer"`
+		Error    *common.RawMessage `json:"error"`
+		Livemode *bool              `json:"livemode"`
+		Metadata common.RawMessage  `json:"metadata"`
+		Customer common.RawMessage  `json:"customer"`
 	}
 	if err := common.Unmarshal(result.LastResponse.RawJSON, &wire); err != nil || wire.Error != nil {
-		return "", errors.New("Stripe did not confirm checkout creation")
+		return nil, errors.New("Stripe did not confirm checkout creation")
 	}
 	if wire.Livemode != nil {
-		_, mode, _ := strings.Cut(apiSecret, "_")
+		_, mode, _ := strings.Cut(config.apiSecret, "_")
 		if strings.HasPrefix(mode, "test_") && *wire.Livemode || strings.HasPrefix(mode, "live_") && !*wire.Livemode {
-			return "", errors.New("Stripe checkout environment does not match the request")
+			return nil, errors.New("Stripe checkout environment does not match the request")
 		}
 	}
-	if wire.ClientReferenceID != nil && result.ClientReferenceID != referenceId {
-		return "", errors.New("Stripe checkout response refers to a different order")
+	if result.ClientReferenceID != "" || wallet && wire.Metadata != nil && result.Metadata[stripeWalletMetadataKey] != params.Metadata[stripeWalletMetadataKey] {
+		return nil, errors.New("Stripe checkout response refers to a different order")
 	}
 	if customerId != "" && wire.Customer != nil && (result.Customer == nil || result.Customer.ID != customerId) {
-		return "", errors.New("Stripe checkout customer does not match the request")
+		return nil, errors.New("Stripe checkout customer does not match the request")
 	}
 	// Line items are expandable. When returned, they must describe the one
 	// Price and quantity we sent; discounts and tax do not change either.
 	if items := result.LineItems; items != nil {
 		if items.HasMore || len(items.Data) != 1 {
-			return "", errors.New("Stripe checkout items do not match the purchase")
+			return nil, errors.New("Stripe checkout items do not match the purchase")
 		}
-		item := items.Data[0]
-		if item == nil || item.Price == nil || item.Price.ID != priceID || item.Quantity != amount ||
-			item.Price.Type != "" && item.Price.Type != stripe.PriceTypeOneTime || item.Price.Recurring != nil {
-			return "", errors.New("Stripe checkout item does not match the purchase")
+		item, expected := items.Data[0], params.LineItems[0]
+		if item == nil || item.Price == nil || item.Price.ID != *expected.Price || item.Quantity != *expected.Quantity {
+			return nil, errors.New("Stripe checkout item does not match the purchase")
+		}
+		if wallet && (item.Price.Type != "" && item.Price.Type != stripe.PriceTypeOneTime || item.Price.Recurring != nil) ||
+			!wallet && item.Price.Type != "" && item.Price.Type != stripe.PriceTypeRecurring {
+			return nil, errors.New("Stripe checkout price does not match the payment mode")
 		}
 	}
-	if result.Object != "" && result.Object != "checkout.session" || result.Mode != "" && result.Mode != stripe.CheckoutSessionModePayment || result.PaymentLink != nil || result.Subscription != nil ||
-		result.Status != "" && result.Status != stripe.CheckoutSessionStatusOpen {
-		return "", errors.New("Stripe did not return an open wallet checkout")
+	if result.Object != "" && result.Object != "checkout.session" || result.Mode != "" && string(result.Mode) != *params.Mode ||
+		result.PaymentLink != nil || wallet && result.Subscription != nil || result.Status != "" && result.Status != stripe.CheckoutSessionStatusOpen {
+		return nil, errors.New("Stripe did not return an open checkout")
 	}
 
 	if _, err := common.ParseHTTPEndpoint(result.URL); err != nil {
-		return "", errors.New("Stripe returned an invalid checkout URL")
+		return nil, errors.New("Stripe returned an invalid checkout URL")
 	}
-	return result.URL, nil
+	return result, nil
 }
 
 func GetChargedAmount(count float64, user model.User) float64 {

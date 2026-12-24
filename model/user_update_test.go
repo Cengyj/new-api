@@ -914,6 +914,46 @@ func TestAffiliateTransferConservesFundsAndPersistsRequestResult(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestAffiliateTransferRearmsWalletReminderAfterRecovery(t *testing.T) {
+	setupAffiliateTransferCompliance(t)
+	setupUserUpdateTestState(t)
+	require.NoError(t, DB.AutoMigrate(&AffiliateTransfer{}))
+	require.NoError(t, DB.Exec("DELETE FROM affiliate_transfers").Error)
+	previousUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 10
+	t.Cleanup(func() { common.QuotaPerUnit = previousUnit })
+	user := User{Username: "reminder-owner", AffCode: "reminder-owner", Status: common.UserStatusEnabled, AffQuota: 100}
+	user.SetSetting(dto.UserSetting{QuotaWarningThreshold: 25})
+	require.NoError(t, DB.Create(&user).Error)
+	require.NoError(t, ClearWalletQuotaReminder(user.Id))
+	t.Cleanup(func() { assert.NoError(t, ClearWalletQuotaReminder(user.Id)) })
+	due, err := ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	require.True(t, due)
+
+	_, err = user.TransferAffQuotaToQuota(10, "reminder-transfer-0001")
+	require.NoError(t, err)
+	due, err = ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	assert.False(t, due, "a partial recovery must not trigger another reminder")
+	_, err = user.TransferAffQuotaToQuota(15, "reminder-transfer-0002")
+	require.NoError(t, err)
+	require.NoError(t, DecreaseUserQuota(user.Id, 1, true))
+	due, err = ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	assert.True(t, due, "reaching the threshold must rearm the next drop")
+	_, err = GetAffiliateTransfer(user.Id, "reminder-transfer-0002")
+	require.NoError(t, err)
+	due, err = ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	assert.False(t, due, "a replay must not rearm while the balance is still low")
+
+	ClearWalletQuotaRemindersAfterRestore()
+	due, err = ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	assert.True(t, due, "restored accounts must not inherit a previous database's marks")
+}
+
 func TestAffiliateTransferCacheRecoveryUsesStoredIdentityAcrossDatabases(t *testing.T) {
 	setupAffiliateTransferCompliance(t)
 	if os.Getenv("NEW_API_REFERRAL_REDIS_ADDR") == "" {
@@ -931,9 +971,10 @@ func TestAffiliateTransferCacheRecoveryUsesStoredIdentityAcrossDatabases(t *test
 			kind := map[string]common.DatabaseType{"sqlite": common.DatabaseTypeSQLite, "mysql": common.DatabaseTypeMySQL, "postgres": common.DatabaseTypePostgreSQL}[dialect]
 			common.SetDatabaseTypes(kind, kind)
 			user := User{Id: 100000000 + int(time.Now().UnixNano()%1000000000), Username: "round4-alias", AffCode: "round4-alias", Status: common.UserStatusEnabled, AffQuota: 100, AffHistoryQuota: 200}
+			user.SetSetting(dto.UserSetting{QuotaWarningThreshold: 25})
 			require.NoError(t, db.AutoMigrate(&User{}, &AffiliateTransfer{}))
 			require.NoError(t, db.Create(&user).Error)
-			keys := []string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id), getWalletCacheFillKey(user.Id)}
+			keys := []string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id), getWalletCacheFillKey(user.Id), quotaReminderKey(user.Id)}
 			t.Cleanup(func() {
 				DB, common.RDB, common.RedisEnabled, common.QuotaPerUnit = previousDB, previousClient, previousEnabled, previousUnit
 				common.SetDatabaseTypes(previousMain, previousLog)
@@ -941,6 +982,9 @@ func TestAffiliateTransferCacheRecoveryUsesStoredIdentityAcrossDatabases(t *test
 				assert.NoError(t, client.Close())
 			})
 			require.NoError(t, populateUserCache(user))
+			due, err := ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			require.True(t, due)
 			unavailable := redis.NewClient(&redis.Options{Addr: os.Getenv("NEW_API_REFERRAL_REDIS_ADDR"), DB: 14, MaxRetries: -1})
 			require.NoError(t, unavailable.Close())
 			connection, err := db.DB()
@@ -1020,6 +1064,10 @@ func TestAffiliateTransferCacheRecoveryUsesStoredIdentityAcrossDatabases(t *test
 			assert.Equal(t, 25, persisted.Quota)
 			assert.Equal(t, 75, persisted.AffQuota)
 			assert.Equal(t, 200, persisted.AffHistoryQuota)
+			require.NoError(t, DecreaseUserQuota(user.Id, 1, true))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.True(t, due, "repairing the committed credit must rearm the next drop")
 		})
 	}
 }

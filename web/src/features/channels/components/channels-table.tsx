@@ -335,9 +335,9 @@ export function ChannelsTable() {
     !enableTagMode &&
     hasPermission(user, 'channel', 'write')
   const reorderActive = reorderEnabled && canReorder
-  useEffect(() => {
-    if (!canReorder) setReorderEnabled(false)
-  }, [canReorder])
+  if (!canReorder && reorderEnabled) {
+    setReorderEnabled(false)
+  }
   const reorderScope = JSON.stringify([
     viewMode,
     reorderActive,
@@ -366,6 +366,7 @@ export function ChannelsTable() {
     cancel: priorityOrder.cancel,
     previewStore: priorityOrder.previewStore,
   })
+  const { root: dragRoot, rootEvents } = drag
   let dragReason: 'sort' | 'tag' | 'permission' | 'busy' | null = null
   if (sortField !== 'priority') dragReason = 'sort'
   else if (enableTagMode) dragReason = 'tag'
@@ -518,10 +519,10 @@ export function ChannelsTable() {
         channels={channels}
       />
       <div
-        ref={drag.root}
+        ref={dragRoot}
         role='region'
         aria-label={t('Channels')}
-        {...drag.rootEvents}
+        {...rootEvents}
         className='relative h-full min-h-0 data-[priority-dragging=true]:select-none data-[priority-dragging=true]:[&_[data-sortable-id]]:pointer-events-none'
       >
         <DataTablePage
@@ -582,6 +583,7 @@ export function ChannelsTable() {
                 title: t('Group'),
                 options: groupFilterOptions,
                 singleSelect: true,
+                translateOptionLabels: false,
               },
             ],
             preActions: (

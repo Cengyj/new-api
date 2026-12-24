@@ -275,11 +275,14 @@ func TestMaintenanceBufferedWritesDatabaseMatrix(t *testing.T) {
 				t.Skip("isolated backup test DSN is not configured")
 			}
 			t.Setenv("SQL_DSN", dsn)
-			oldDB, oldPath, oldGate, oldMaster := DB, common.SQLitePath, common.BusinessWork, common.IsMasterNode
+			t.Setenv("LOG_SQL_DSN", "")
+			oldDB, oldLogDB := DB, LOG_DB
+			oldPath, oldGate, oldMaster := common.SQLitePath, common.BusinessWork, common.IsMasterNode
 			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 			common.SQLitePath, common.BusinessWork, common.IsMasterNode = filepath.Join(t.TempDir(), "maintenance.db"), common.NewWorkGate(), false
 			t.Cleanup(func() {
-				DB, common.SQLitePath, common.BusinessWork, common.IsMasterNode = oldDB, oldPath, oldGate, oldMaster
+				DB, LOG_DB = oldDB, oldLogDB
+				common.SQLitePath, common.BusinessWork, common.IsMasterNode = oldPath, oldGate, oldMaster
 				common.SetDatabaseTypes(oldMain, oldLog)
 				initCol()
 			})
@@ -287,6 +290,9 @@ func TestMaintenanceBufferedWritesDatabaseMatrix(t *testing.T) {
 			CacheQuotaData, quotaDataFlushPending, quotaDataFlushID = make(map[string]*QuotaData), nil, ""
 			t.Cleanup(func() { CacheQuotaData, quotaDataFlushPending, quotaDataFlushID = make(map[string]*QuotaData), nil, "" })
 			require.NoError(t, InitDB())
+			// Reopening drains separate log connections. Keep the suite's
+			// in-memory SQLite database outside this test's restore scope.
+			LOG_DB = DB
 			db := DB
 			t.Cleanup(func() {
 				_ = common.BusinessWork.Resume(common.BusinessWork.Status().Epoch)
@@ -318,6 +324,9 @@ func TestMaintenanceBufferedWritesDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 1, user.RequestCount)
 			require.NoError(t, db.Model(&User{}).Where("id = ?", user.Id).Update("request_count", 0).Error)
 
+			oldRedis := common.RedisEnabled
+			common.RedisEnabled, common.BatchUpdateEnabled = false, true
+			t.Cleanup(func() { common.RedisEnabled = oldRedis })
 			addNewRecord(BatchUpdateTypeUserQuota, user.Id, -10)
 			addNewRecord(BatchUpdateTypeUsedQuota, user.Id, 10)
 			addNewRecord(BatchUpdateTypeRequestCount, user.Id, 1)
@@ -325,6 +334,9 @@ func TestMaintenanceBufferedWritesDatabaseMatrix(t *testing.T) {
 			cancel()
 			require.Error(t, FlushBatchUpdates(canceled))
 			require.NotEmpty(t, batchFlushID)
+			balance, err := GetSettledUserQuota(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, 90, balance, "a retained uncommitted batch counts toward the reminder balance")
 			// Simulate an acknowledged-on-server commit whose response was lost.
 			require.NoError(t, CommitBufferedWrites(context.Background(), batchFlushID, func(tx *gorm.DB) error {
 				return tx.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]any{"quota": 90, "used_quota": 10, "request_count": 1}).Error
@@ -332,7 +344,22 @@ func TestMaintenanceBufferedWritesDatabaseMatrix(t *testing.T) {
 			addNewRecord(BatchUpdateTypeUserQuota, user.Id, -7)
 			addNewRecord(BatchUpdateTypeUsedQuota, user.Id, 7)
 			addNewRecord(BatchUpdateTypeRequestCount, user.Id, 1)
-			require.NoError(t, FlushBatchUpdates(context.Background()))
+			balance, err = GetSettledUserQuota(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, 83, balance, "only the new pending batch counts after the previous one committed")
+			// Force the flush between reading the SQL balance and reading the
+			// pending delta, without relying on goroutine timing.
+			flushed := false
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("flush_after_balance_read", func(tx *gorm.DB) {
+				if !flushed && tx.Statement.Table == "users" {
+					flushed = true
+					tx.AddError(FlushBatchUpdates(context.Background()))
+				}
+			}))
+			balance, err = GetSettledUserQuota(user.Id)
+			require.NoError(t, db.Callback().Query().Remove("flush_after_balance_read"))
+			require.NoError(t, err)
+			assert.Equal(t, 83, balance, "a flush during the read must not lose the pending deduction")
 			require.NoError(t, db.First(&user, user.Id).Error)
 			assert.Equal(t, 83, user.Quota)
 			assert.Equal(t, 17, user.UsedQuota)

@@ -236,7 +236,7 @@ func newReferralIntegrationDatabase(t *testing.T, dialect string) (*gorm.DB, str
 	t.Helper()
 	if dialect == "sqlite" {
 		path := filepath.Join(t.TempDir(), "referral.db")
-		db, err := gorm.Open(sqlite.Open(path), newGormConfig(true))
+		db, err := openDatabase(sqliteDialector{sqlite.Dialector{DSN: path}}, true)
 		require.NoError(t, err)
 		connection, err := db.DB()
 		require.NoError(t, err)
@@ -256,7 +256,7 @@ func newReferralIntegrationDatabase(t *testing.T, dialect string) (*gorm.DB, str
 		host, _, err := net.SplitHostPort(configuration.Addr)
 		require.NoError(t, err)
 		require.True(t, net.ParseIP(host).IsLoopback(), "only isolated loopback database instances are accepted")
-		adminDialector = mysql.Open(originalDSN)
+		adminDialector = mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: originalDSN}}}
 		configuration.DBName = name
 		configuration.ParseTime = true
 		isolatedDSN = configuration.FormatDSN()
@@ -265,19 +265,19 @@ func newReferralIntegrationDatabase(t *testing.T, dialect string) (*gorm.DB, str
 		configuration, err := url.Parse(originalDSN)
 		require.NoError(t, err)
 		require.True(t, net.ParseIP(configuration.Hostname()).IsLoopback(), "only isolated loopback database instances are accepted")
-		adminDialector = postgres.Open(originalDSN)
+		adminDialector = postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{DSN: originalDSN, PreferSimpleProtocol: true}}}
 		configuration.Path = "/" + name
 		isolatedDSN = configuration.String()
 		databaseDialector = postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{DSN: isolatedDSN, PreferSimpleProtocol: true}}}
 	}
-	admin, err := gorm.Open(adminDialector, newGormConfig(false))
+	admin, err := openDatabase(adminDialector, false)
 	require.NoError(t, err)
 	statement := "CREATE DATABASE " + name
 	if dialect == "mysql" {
 		statement += " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
 	}
 	require.NoError(t, admin.Exec(statement).Error)
-	db, err := gorm.Open(databaseDialector, newGormConfig(false))
+	db, err := openDatabase(databaseDialector, false)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		connection, closeErr := db.DB()
@@ -315,16 +315,20 @@ func TestReferralMigrationFreshAndExistingDatabases(t *testing.T) {
 						fields := make([]reflect.StructField, 0, model.typeOf.NumField())
 						for index := range model.typeOf.NumField() {
 							field := model.typeOf.Field(index)
-							if !field.IsExported() || field.Name == "ReferralRateBPS" || field.Name == "ReferralExpiresAt" || field.Name == "RegistrationAffCode" || field.Name == "CreditedQuota" || field.Name == "WaffoMerchantID" {
+							if !field.IsExported() {
 								continue
 							}
-							if field.Name == "Quota" || field.Name == "AffQuota" || field.Name == "AffHistoryQuota" {
+							switch field.Name {
+							case "ReferralRateBPS", "ReferralExpiresAt", "RegistrationAffCode", "CreditedQuota", "WaffoMerchantID", "StripeSessionKey":
+								continue
+							case "Quota", "AffQuota", "AffHistoryQuota":
 								field.Tag = reflect.StructTag(strings.ReplaceAll(string(field.Tag), "type:bigint", "type:int"))
 							}
 							fields = append(fields, field)
 						}
 						require.NoError(t, db.Table(model.table).AutoMigrate(reflect.New(reflect.StructOf(fields)).Interface()))
 					}
+					require.False(t, db.Migrator().HasColumn(&TopUp{}, "StripeSessionKey"))
 					legacyDatabaseType := map[string]common.DatabaseType{"sqlite": common.DatabaseTypeSQLite, "mysql": common.DatabaseTypeMySQL, "postgres": common.DatabaseTypePostgreSQL}[dialect]
 					require.NoError(t, ensureUserQuotaColumns(db, legacyDatabaseType), "the representative old schema must pass the existing startup guard")
 					legacyColumns, err := db.Migrator().ColumnTypes("users")
@@ -352,6 +356,12 @@ func TestReferralMigrationFreshAndExistingDatabases(t *testing.T) {
 				quota := 100
 				merchantOrder := TopUp{UserId: 2, TradeNo: "merchant-snapshot-order", Amount: 10, Money: 10, CreditedQuota: &quota, WaffoMerchantID: &merchantID, PaymentProvider: PaymentProviderWaffo, PaymentMethod: PaymentMethodWaffo, Status: common.TopUpStatusPending}
 				require.NoError(t, db.Create(&merchantOrder).Error)
+				// Pending Stripe and unrelated orders can both lack a session.
+				sessionKey := "stripe_0123456789abcdef0123456789abcdef"
+				bound := TopUp{TradeNo: "stripe-bound", PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending, StripeSessionKey: &sessionKey}
+				pending := TopUp{TradeNo: "stripe-pending", PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending}
+				require.NoError(t, db.Create(&bound).Error)
+				require.NoError(t, db.Create(&pending).Error)
 				recorder := &migrationSQLRecorder{}
 				repeated := db.Session(&gorm.Session{Logger: recorder})
 				require.NoError(t, repeated.AutoMigrate(&User{}, &TopUp{}, &Option{}, &ReferralRebate{}, &AffiliateTransfer{}))
@@ -363,6 +373,14 @@ func TestReferralMigrationFreshAndExistingDatabases(t *testing.T) {
 				assert.Equal(t, merchantID, *storedMerchantOrder.WaffoMerchantID)
 				assert.Equal(t, quota, *storedMerchantOrder.CreditedQuota)
 				assert.Equal(t, common.TopUpStatusPending, storedMerchantOrder.Status)
+				assert.Nil(t, storedMerchantOrder.StripeSessionKey)
+				var storedBound, storedPending TopUp
+				require.NoError(t, db.First(&storedBound, bound.Id).Error)
+				assert.Equal(t, &sessionKey, storedBound.StripeSessionKey)
+				require.Error(t, db.Model(&pending).Update("stripe_session_key", sessionKey).Error, "a session cannot be bound to two orders")
+				require.NoError(t, db.First(&storedPending, pending.Id).Error)
+				assert.Nil(t, storedPending.StripeSessionKey)
+				require.NoError(t, db.Model(&pending).Update("stripe_session_key", "stripe_fedcba9876543210fedcba9876543210").Error)
 				if legacy {
 					var owner, invitee User
 					require.NoError(t, db.First(&owner, 1).Error)
@@ -380,6 +398,7 @@ func TestReferralMigrationFreshAndExistingDatabases(t *testing.T) {
 					assert.EqualValues(t, 400, order.CompleteTime)
 					assert.Nil(t, order.CreditedQuota)
 					assert.Nil(t, order.WaffoMerchantID, "migration must not invent a merchant for historical orders")
+					assert.Nil(t, order.StripeSessionKey, "historical orders must remain unbound")
 					assert.Error(t, db.Create(&User{Username: owner.Username, AffCode: "different-code"}).Error)
 					assert.Error(t, db.Create(&User{Username: "different-user", AffCode: owner.AffCode}).Error)
 					assert.Error(t, db.Create(&TopUp{TradeNo: order.TradeNo}).Error)
