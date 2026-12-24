@@ -136,7 +136,6 @@ func userCheckinWithoutTransaction(checkin *Checkin, userId int, quotaAwarded in
 		DB.Delete(checkin)
 		return nil, common.NewMessage("Check-in failed: quota update error")
 	}
-	rearmWalletQuotaReminderIfRecovered(userId)
 
 	return checkin, nil
 }

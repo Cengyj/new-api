@@ -1440,16 +1440,15 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
-		if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
-			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
-		}
-		return nil
-	}
-	if err := increaseUserQuota(id, quota); err != nil {
+	} else if err := increaseUserQuota(id, quota); err != nil {
 		return err
 	}
 	if cacheErr := cacheIncrUserQuota(id, int64(quota)); cacheErr != nil {
 		common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+	} else if quota > 0 {
+		// Both refunds and reservation rollbacks come through here. Only a
+		// recovered balance can rearm a previous low-balance reminder.
+		rearmWalletQuotaReminderIfRecovered(id)
 	}
 	return nil
 }

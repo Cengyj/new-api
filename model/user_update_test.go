@@ -914,6 +914,105 @@ func TestAffiliateTransferConservesFundsAndPersistsRequestResult(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestWalletRefundRearmsReminderOnlyAfterRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		batch bool
+		redis bool
+	}{
+		{name: "direct"},
+		{name: "batch", batch: true},
+		{name: "redis", redis: true},
+		{name: "redis_batch", redis: true, batch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupUserUpdateTestState(t)
+			resetBatchUpdateTestState(t)
+			common.BatchUpdateEnabled = tc.batch
+			user := User{Username: "refund-owner", AffCode: "refund-owner", Status: common.UserStatusEnabled, AuthVersion: 1, Quota: 100}
+			user.SetSetting(dto.UserSetting{QuotaWarningThreshold: 100})
+			require.NoError(t, DB.Create(&user).Error)
+			if tc.redis {
+				useUserCacheMiniRedis(t)
+				require.NoError(t, populateUserCache(user))
+			}
+			require.NoError(t, ClearWalletQuotaReminder(user.Id))
+			t.Cleanup(func() { assert.NoError(t, ClearWalletQuotaReminder(user.Id)) })
+			require.NoError(t, DecreaseUserQuota(user.Id, 20, false))
+			due, err := ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			require.True(t, due)
+
+			reserved, err := TryReserveUserQuota(user.Id, 10)
+			require.NoError(t, err)
+			require.True(t, reserved)
+			require.NoError(t, IncreaseUserQuota(user.Id, 10, false))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.False(t, due, "returning a temporary reservation to a low balance must not rearm")
+			require.NoError(t, IncreaseUserQuota(user.Id, 19, false))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.False(t, due, "a partial refund below the threshold must not rearm")
+
+			require.NoError(t, IncreaseUserQuota(user.Id, 1, false))
+			balance, err := GetSettledUserQuota(user.Id)
+			require.NoError(t, err)
+			require.Equal(t, 100, balance)
+			require.NoError(t, DecreaseUserQuota(user.Id, 1, false))
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.True(t, due, "a refund reaching the threshold must rearm the next drop")
+			due, err = ClaimWalletQuotaReminder(user.Id, true)
+			require.NoError(t, err)
+			assert.False(t, due, "the next drop must still remind only once")
+		})
+	}
+}
+
+func TestWalletRefundAfterRedisExpiryUsesPendingBalance(t *testing.T) {
+	setupUserUpdateTestState(t)
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+	user := User{Username: "expired-refund", AffCode: "expired-refund", Status: common.UserStatusEnabled, AuthVersion: 1, Quota: 80}
+	user.SetSetting(dto.UserSetting{QuotaWarningThreshold: 100})
+	require.NoError(t, DB.Create(&user).Error)
+	require.NoError(t, populateUserCache(user))
+	due, err := ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	require.True(t, due)
+
+	// A task can fail long after the original charge was flushed to SQL.
+	server.FastForward(time.Duration(userCacheTTLSeconds()+1) * time.Second)
+	key := getUserCacheKey(user.Id)
+	require.False(t, server.Exists(key))
+	require.NoError(t, SetUserAuthVersionFence(user.Id, user.AuthVersion+1))
+	_, err = GetSettledUserQuota(user.Id)
+	assert.ErrorIs(t, err, ErrUserAuthCachePending, "a cold read must respect a pending version change")
+	require.NoError(t, common.RDB.Del(t.Context(), getUserAuthFenceKey(user.Id)).Err())
+	require.NoError(t, IncreaseUserQuota(user.Id, 20, false))
+	balance, err := GetSettledUserQuota(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 100, balance)
+	assert.False(t, server.Exists(key), "a reminder read must not publish the pre-refund SQL balance")
+	require.NoError(t, FlushBatchUpdates(t.Context()))
+	cached, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 100, cached.Quota)
+	require.NoError(t, DecreaseUserQuota(user.Id, 1, false))
+	due, err = ClaimWalletQuotaReminder(user.Id, true)
+	require.NoError(t, err)
+	assert.True(t, due, "recovery while the cache was cold must rearm the next drop")
+
+	require.NoError(t, common.RDB.HSet(t.Context(), key, "CacheMAC", "invalid").Err())
+	_, err = GetSettledUserQuota(user.Id)
+	assert.ErrorIs(t, err, errUserCacheInvalid, "an invalid live hash must not fall back to SQL")
+	require.NoError(t, common.RDB.HSet(t.Context(), key, "WalletRedisRunID", strings.Repeat("0", 40)).Err())
+	_, err = GetSettledUserQuota(user.Id)
+	assert.ErrorIs(t, err, ErrWalletCacheRecoveryRequired, "a different Redis generation is not a cache miss")
+}
+
 func TestAffiliateTransferRearmsWalletReminderAfterRecovery(t *testing.T) {
 	setupAffiliateTransferCompliance(t)
 	setupUserUpdateTestState(t)

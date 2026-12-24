@@ -23,6 +23,7 @@ var ErrWalletCacheRecoveryRequired = common.NewMessage("Wallet cache recovery is
 var ErrWalletCacheValidationUnavailable = common.NewMessage("Wallet cache validation is unavailable. Try again later.")
 
 var errUserCacheInvalid = errors.New("user cache is invalid")
+var errUserCacheMissing = fmt.Errorf("%w: cache is missing", errUserCacheInvalid)
 
 // A restored Redis snapshot can contain an old complete balance without a
 // committed credit's marker. Validate its server run inside the same command
@@ -291,7 +292,7 @@ func cacheGetUserBaseWithContext(ctx context.Context, userId int) (*UserBase, er
 		return nil, walletCacheValidationError(err)
 	}
 	if len(command.Val()) == 0 {
-		return nil, fmt.Errorf("%w: cache is missing", errUserCacheInvalid)
+		return nil, errUserCacheMissing
 	}
 	if _, ok := command.Val()["Quota"]; !ok {
 		return nil, fmt.Errorf("%w: quota is missing", errUserCacheInvalid)

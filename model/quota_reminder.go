@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -21,13 +22,34 @@ func quotaReminderKey(userId int) string {
 	return fmt.Sprintf("quota_reminded:%d", userId)
 }
 
-// GetSettledUserQuota returns the wallet balance after settlement. When Redis
-// is enabled the cache is updated synchronously by quota mutations; when Redis
-// is disabled and batch updates are enabled, pending unflushed deltas are added
-// to the database balance so the reminder check sees the settled amount.
+// GetSettledUserQuota returns the wallet balance for low-quota reminders.
+// A live Redis balance already includes pending writes. When it expires, a
+// reminder must neither ignore those writes nor repopulate Redis from stale SQL.
 func GetSettledUserQuota(userId int) (int, error) {
-	if common.RedisEnabled || !common.BatchUpdateEnabled {
+	if !common.BatchUpdateEnabled {
 		return GetUserQuota(userId, false)
+	}
+	balance, _, err := batchedWalletReminderBalance(userId)
+	return balance, err
+}
+
+// batchedWalletReminderBalance also reads the user's threshold settings when
+// Redis is enabled, so a second lookup cannot hydrate a missing balance.
+func batchedWalletReminderBalance(userId int) (int, string, error) {
+	if common.RedisEnabled {
+		cached, err := cacheGetUserBase(userId)
+		if err == nil {
+			return cached.Quota, cached.Setting, nil
+		}
+		// Rely on the guarded read itself to distinguish a missing key from
+		// an invalid hash, even if the key changes before another command.
+		if !errors.Is(err, errUserCacheMissing) {
+			return 0, "", err
+		}
+	}
+	columns := "quota"
+	if common.RedisEnabled {
+		columns += ", auth_version, setting"
 	}
 	for {
 		batchFlushMu.Lock()
@@ -40,19 +62,30 @@ func GetSettledUserQuota(userId int) (int, error) {
 
 		var balance struct {
 			Quota        int
+			Setting      string
+			AuthVersion  int64
 			FlushApplied bool
 		}
 		query := DB.Model(&User{}).Where("id = ?", userId)
 		if retained == 0 {
-			query = query.Select("quota")
+			query = query.Select(columns)
 		} else {
 			// A lost commit response leaves the batch in memory. Read the receipt
 			// and balance in one snapshot so committed deltas are never counted twice.
 			receipt := DB.Model(&BufferedWriteReceipt{}).Select("1").Where("id = ?", flushID)
-			query = query.Select("quota, EXISTS (?) AS flush_applied", receipt)
+			query = query.Select(columns+", EXISTS (?) AS flush_applied", receipt)
 		}
 		if err := query.Take(&balance).Error; err != nil {
-			return 0, err
+			return 0, "", err
+		}
+		if common.RedisEnabled {
+			floor, err := getUserAuthVersionFloor(context.Background(), common.RDB, userId)
+			if err != nil {
+				return 0, "", err
+			}
+			if floor > balance.AuthVersion {
+				return 0, "", ErrUserAuthCachePending
+			}
 		}
 		pending := pendingBatchUpdateDelta(BatchUpdateTypeUserQuota, userId)
 		// Retry if a flush could have moved a pending delta into SQL during
@@ -67,7 +100,8 @@ func GetSettledUserQuota(userId int) (int, error) {
 		if !balance.FlushApplied && retained != 0 {
 			total = total.Add(decimal.NewFromInt(int64(retained)))
 		}
-		return common.WalletQuotaFromDecimalStrict(total)
+		quota, err := common.WalletQuotaFromDecimalStrict(total)
+		return quota, balance.Setting, err
 	}
 }
 
@@ -118,15 +152,29 @@ func rearmWalletQuotaReminderIfRecovered(userId int) {
 			return
 		}
 	}
-	balance, err := GetSettledUserQuota(userId)
-	if err != nil {
-		return
+	var balance int
+	var threshold float64
+	if common.RedisEnabled && common.BatchUpdateEnabled {
+		quota, rawSetting, err := batchedWalletReminderBalance(userId)
+		if err != nil {
+			return
+		}
+		balance = quota
+		threshold = (&UserBase{Setting: rawSetting}).GetSetting().QuotaWarningThreshold
+	} else {
+		quota, err := GetSettledUserQuota(userId)
+		if err != nil {
+			return
+		}
+		balance = quota
+		if setting, settingErr := GetUserSetting(userId, false); settingErr == nil {
+			threshold = setting.QuotaWarningThreshold
+		}
 	}
-	common.OptionMapRWMutex.RLock()
-	threshold := float64(common.QuotaRemindThreshold)
-	common.OptionMapRWMutex.RUnlock()
-	if setting, settingErr := GetUserSetting(userId, false); settingErr == nil && setting.QuotaWarningThreshold != 0 {
-		threshold = setting.QuotaWarningThreshold
+	if threshold == 0 {
+		common.OptionMapRWMutex.RLock()
+		threshold = float64(common.QuotaRemindThreshold)
+		common.OptionMapRWMutex.RUnlock()
 	}
 	if float64(balance) >= threshold {
 		if err := ClearWalletQuotaReminder(userId); err != nil {
