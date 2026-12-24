@@ -422,6 +422,79 @@ func TestUpdatePendingTopUpStatus_RejectsMismatchedPaymentProvider(t *testing.T)
 	}
 }
 
+func TestSubscriptionPurchaseLimitWithColdCache(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		for _, method := range []string{PaymentMethodStripe, PaymentMethodBalance} {
+			t.Run(dialect+"/"+method, func(t *testing.T) {
+				db, _ := newReferralIntegrationDatabase(t, dialect)
+				previousDB, previousLog := DB, LOG_DB
+				previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
+				previousRedis, previousUnit := common.RedisEnabled, common.QuotaPerUnit
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				t.Cleanup(cancel)
+				DB, LOG_DB = db.WithContext(ctx), db
+				kind := common.DatabaseType(dialect)
+				common.SetDatabaseTypes(kind, kind)
+				common.RedisEnabled, common.QuotaPerUnit = false, 100
+				t.Cleanup(func() {
+					assert.NoError(t, PurgeSubscriptionPlanCache())
+					DB, LOG_DB = previousDB, previousLog
+					common.SetDatabaseTypes(previousMainType, previousLogType)
+					common.RedisEnabled, common.QuotaPerUnit = previousRedis, previousUnit
+				})
+				require.NoError(t, db.AutoMigrate(&User{}, &SubscriptionPlan{}, &UserSubscription{}, &SubscriptionOrder{}, &TopUp{}, &Log{}))
+				user := insertUserForPaymentGuardTest(t, 201, 2000)
+				plan := insertSubscriptionPlanForPaymentGuardTest(t, 302)
+				require.NoError(t, db.Model(plan).Update("max_purchase_per_user", 1).Error)
+				const trade = "limited-plan"
+				if method == PaymentMethodStripe {
+					insertSubscriptionOrderForPaymentGuardTest(t, trade, user.Id, plan.Id, PaymentProviderStripe)
+				}
+				pool, err := db.DB()
+				require.NoError(t, err)
+				if dialect == "sqlite" {
+					// SQLite uses one connection here. Exercise a cold lookup after the first grant.
+					pool.SetMaxOpenConns(1)
+					_, err = AdminBindSubscription(user.Id, plan.Id, "")
+					require.NoError(t, err)
+				} else {
+					// Commit the first grant through a second connection immediately before
+					// this purchase acquires the user lock. The limit must see that grant.
+					pool.SetMaxOpenConns(2)
+					granted := false
+					const hook = "test:grant_before_subscription_user_lock"
+					require.NoError(t, db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) {
+						if granted || tx.Statement.Table != "users" {
+							return
+						}
+						granted = true
+						_, grantErr := AdminBindSubscription(user.Id, plan.Id, "")
+						require.NoError(t, grantErr)
+					}))
+					t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(hook)) })
+				}
+				require.NoError(t, PurgeSubscriptionPlanCache())
+				if method == PaymentMethodBalance {
+					err = PurchaseSubscriptionWithBalance(user.Id, plan.Id)
+				} else {
+					err = CompleteSubscriptionOrder(trade, "", PaymentProviderStripe, "")
+				}
+				assert.ErrorContains(t, err, "Purchase limit for this plan has been reached")
+				assert.EqualValues(t, 1, countUserSubscriptionsForPaymentGuardTest(t, user.Id))
+				assert.Equal(t, user.Quota, getUserQuotaForPaymentGuardTest(t, user.Id))
+				var paid int64
+				require.NoError(t, db.Model(&SubscriptionOrder{}).Where("status = ?", common.TopUpStatusSuccess).Count(&paid).Error)
+				assert.Zero(t, paid)
+				if method == PaymentMethodStripe {
+					order, err := GetSubscriptionOrderByTradeNoWithError(trade)
+					require.NoError(t, err)
+					assert.Equal(t, common.TopUpStatusPending, order.Status)
+				}
+			})
+		}
+	}
+}
+
 func TestCompleteSubscriptionOrder_RejectsMismatchedPaymentProvider(t *testing.T) {
 	truncateTables(t)
 
