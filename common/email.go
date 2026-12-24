@@ -143,17 +143,13 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(mail)
-	if err != nil {
+	if _, err := w.Write(mail); err != nil {
 		return err
 	}
-	err = w.Close()
-	if err != nil {
+	if err := w.Close(); err != nil {
 		return err
 	}
-	err = client.Quit()
-	if err != nil {
-		SysError(LogText("failed to send email to %s: %v", receiver, err))
-	}
-	return err
+	// DATA was accepted. A lost QUIT reply must not invalidate an emailed code.
+	_ = client.Quit()
+	return nil
 }

@@ -12,13 +12,20 @@ import (
 	"math/big"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type fakeSMTPDelivery struct {
+	rejectData    bool
+	dropQuitReply bool
+}
 
 type fakeSMTPServer struct {
 	listener          net.Listener
@@ -26,6 +33,7 @@ type fakeSMTPServer struct {
 	port              int
 	cert              tls.Certificate
 	advertiseSTARTTLS bool
+	delivery          fakeSMTPDelivery
 	authMechanisms    []string
 	messages          chan string
 	authCommands      chan string
@@ -37,6 +45,10 @@ func newFakeSMTPServer(t *testing.T) *fakeSMTPServer {
 }
 
 func newFakeSMTPServerWithSTARTTLSAdvertisement(t *testing.T, advertiseSTARTTLS bool) *fakeSMTPServer {
+	return newFakeSMTPServerWithDelivery(t, advertiseSTARTTLS, fakeSMTPDelivery{})
+}
+
+func newFakeSMTPServerWithDelivery(t *testing.T, advertiseSTARTTLS bool, delivery fakeSMTPDelivery) *fakeSMTPServer {
 	t.Helper()
 
 	cert, err := newTestTLSCertificate()
@@ -56,6 +68,7 @@ func newFakeSMTPServerWithSTARTTLSAdvertisement(t *testing.T, advertiseSTARTTLS 
 		port:              port,
 		cert:              cert,
 		advertiseSTARTTLS: advertiseSTARTTLS,
+		delivery:          delivery,
 		authMechanisms:    []string{"PLAIN", "LOGIN"},
 		messages:          make(chan string, 1),
 		authCommands:      make(chan string, 1),
@@ -189,12 +202,18 @@ func (s *fakeSMTPServer) serve() {
 				}
 				data.WriteString(dataLine)
 			}
+			if s.delivery.rejectData {
+				_ = writeSMTPLine(rw, "554 5.6.0 Message rejected")
+				return
+			}
 			s.messages <- data.String()
 			if err := writeSMTPLine(rw, "250 2.0.0 Queued"); err != nil {
 				return
 			}
 		case upperCommand == "QUIT":
-			_ = writeSMTPLine(rw, "221 2.0.0 Bye")
+			if !s.delivery.dropQuitReply {
+				_ = writeSMTPLine(rw, "221 2.0.0 Bye")
+			}
 			return
 		default:
 			if err := writeSMTPLine(rw, "502 5.5.1 Command not implemented"); err != nil {
@@ -265,6 +284,41 @@ func withSMTPSettings(t *testing.T) {
 		SMTPToken = originalSMTPToken
 		SystemName = originalSystemName
 	})
+}
+
+func TestSendEmailSMTPAcceptance(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		delivery fakeSMTPDelivery
+	}{
+		{"accepted DATA then disconnected during QUIT", fakeSMTPDelivery{dropQuitReply: true}},
+		{"rejected DATA", fakeSMTPDelivery{rejectData: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeSMTPServerWithDelivery(t, false, tc.delivery)
+			t.Cleanup(server.close)
+			withSMTPSettings(t)
+			SMTPServer = server.host
+			SMTPPort = server.port
+			SMTPSSLEnabled = false
+			SMTPStartTLSEnabled = false
+			SMTPAccount = ""
+			SMTPFrom = "sender@example.com"
+			SMTPToken = ""
+
+			err := SendEmail("Verification", "receiver@example.com", "<p>Confirmation</p>")
+			if tc.delivery.rejectData {
+				var reply *textproto.Error
+				require.ErrorAs(t, err, &reply)
+				assert.Equal(t, 554, reply.Code)
+				assert.Empty(t, server.messages)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, server.messages, 1)
+			assert.Contains(t, <-server.messages, "<p>Confirmation</p>")
+		})
+	}
 }
 
 func TestSendEmailUsesExplicitStartTLSWithInsecureCertificate(t *testing.T) {
