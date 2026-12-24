@@ -248,6 +248,109 @@ it('searches the new label after an open option is masked and no longer matches 
   expect(screen.getByRole('option', { name: '••••' })).toBeVisible()
 })
 
+const visibleGroups = groupFilter([
+  { label: 'image', value: 'image' },
+  { label: 'image_free', value: 'image_free' },
+])
+const maskedGroups = groupFilter([
+  { label: '••••', value: 'image' },
+  { label: '••••', value: 'image_free' },
+])
+
+it('keeps the active option accessible when a search narrows to the highlighted group', async () => {
+  const user = userEvent.setup()
+  render(<Fixture filters={visibleGroups} />)
+  await user.click(screen.getByRole('button', { name: /^Group/ }))
+  const search = screen.getByPlaceholderText('Group')
+  await user.keyboard('{ArrowDown}')
+  await user.type(search, 'free')
+  const selected = screen.getByRole('option', {
+    name: 'image_free',
+    selected: true,
+  })
+  expect(search).toHaveAttribute('aria-activedescendant', selected.id)
+  await user.keyboard('{Enter}')
+  expect(screen.getByLabelText('Group filter value')).toHaveTextContent(
+    '["image_free"]'
+  )
+})
+
+it('keeps keyboard focus on the highlighted group when labels change', async () => {
+  const user = userEvent.setup()
+  const { rerender } = render(<Fixture filters={maskedGroups} />)
+  await user.click(screen.getByRole('button', { name: /^Group/ }))
+  const search = screen.getByPlaceholderText('Group')
+  await user.keyboard('{ArrowDown}')
+  const before = screen.getByRole('option', { selected: true })
+  expect(search).toHaveAttribute('aria-activedescendant', before.id)
+  rerender(<Fixture filters={visibleGroups} />)
+  const current = screen.getByRole('option', {
+    name: 'image_free',
+    selected: true,
+  })
+  expect(search).toHaveAttribute('aria-activedescendant', current.id)
+  await user.keyboard('{Enter}')
+  expect(screen.getByLabelText('Group filter value')).toHaveTextContent(
+    '["image_free"]'
+  )
+})
+
+it('updates an active group search when masked names become visible before the popup unmounts', async () => {
+  setMobileViewport(true)
+  const user = userEvent.setup()
+  const { rerender } = render(
+    <Fixture collapsibleOnMobile filters={maskedGroups} />
+  )
+  await user.click(screen.getByRole('button', { name: /^Group/ }))
+  const search = screen.getByPlaceholderText('Group')
+  await user.type(search, 'image')
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+
+  rerender(<Fixture collapsibleOnMobile filters={visibleGroups} />)
+  expect(search).toHaveValue('image')
+  expect(screen.getByRole('option', { name: 'image' })).toBeVisible()
+  expect(screen.queryByText('No results found.')).not.toBeInTheDocument()
+
+  rerender(<Fixture collapsibleOnMobile filters={maskedGroups} />)
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+  expect(screen.getByText('No results found.')).toBeVisible()
+  rerender(<Fixture collapsibleOnMobile filters={visibleGroups} />)
+  await user.keyboard('{ArrowDown}')
+  const active = screen.getByRole('option', {
+    name: 'image_free',
+    selected: true,
+  })
+  expect(search).toHaveAttribute('aria-activedescendant', active.id)
+  await user.keyboard('{Enter}')
+  expect(screen.getByLabelText('Group filter value')).toHaveTextContent(
+    '["image_free"]'
+  )
+})
+
+it('ranks an exact group match first and resets the search on reopen without clearing the selection', async () => {
+  const user = userEvent.setup()
+  const filters = groupFilter([
+    { label: 'image_free', value: 'image_free' },
+    { label: 'image', value: 'image' },
+  ])
+  render(<Fixture filters={filters} />)
+  const trigger = screen.getByRole('button', { name: /^Group/ })
+  await user.click(trigger)
+  await user.type(screen.getByPlaceholderText('Group'), 'image')
+  expect(screen.getAllByRole('option')[0]).toHaveTextContent(/^image$/)
+  await user.keyboard('{Enter}{Escape}')
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.getByLabelText('Group filter value')).toHaveTextContent(
+    '["image"]'
+  )
+  await user.click(trigger)
+  const search = screen.getByPlaceholderText('Group')
+  expect(search).toHaveValue('')
+  await user.type(search, 'Clear')
+  await user.click(screen.getByRole('option', { name: 'Clear filters' }))
+  expect(screen.getByLabelText('Group filter value')).toHaveTextContent('null')
+})
+
 it('hides the mobile filter group while keeping reset and quick actions accessible', async () => {
   setMobileViewport(true)
   const user = userEvent.setup()

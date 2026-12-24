@@ -67,12 +67,29 @@ function DataTableFacetedFilterInner<TData, TValue>(
   props: DataTableFacetedFilterProps<TData, TValue>
 ) {
   const { t } = useTranslation()
+  const [search, setSearch] = React.useState('')
   const facets = props.column?.getFacetedUniqueValues()
   const filterValue = props.column?.getFilterValue() as string[] | undefined
   const selectedValues = new Set(filterValue)
   const clearLabel = t('Clear filters')
   const getOptionLabel = (label: string) =>
     props.translateOptionLabels === false ? label : t(label)
+
+  // A label can change while a search is active (e.g. masking group
+  // names). Rank the current labels with cmdk's own matcher so the empty
+  // state updates without replacing a still-highlighted option.
+  const rankedOptions = props.options.map((option) => {
+    const label = getOptionLabel(option.label)
+    return {
+      option,
+      label,
+      score: search ? defaultFilter(label.trim(), search, []) : 1,
+    }
+  })
+  if (search) rankedOptions.sort((a, b) => b.score - a.score)
+  const showClear =
+    selectedValues.size > 0 &&
+    (!search || defaultFilter(clearLabel.trim(), search, []) > 0)
 
   const handleOptionSelect = (optionValue: string) => {
     const nextSelectedValues = getNextSelectedValues(
@@ -87,7 +104,11 @@ function DataTableFacetedFilterInner<TData, TValue>(
   }
 
   return (
-    <Popover>
+    <Popover
+      onOpenChange={(open) => {
+        if (!open) setSearch('')
+      }}
+    >
       <PopoverTrigger
         render={
           <Button variant='outline' size='sm' className='h-8 border-dashed' />
@@ -130,29 +151,33 @@ function DataTableFacetedFilterInner<TData, TValue>(
         )}
       </PopoverTrigger>
       <PopoverContent className='max-w-[360px] min-w-[200px] p-0' align='start'>
-        <Command filter={filterByVisibleLabel}>
-          <CommandInput placeholder={props.title} />
+        <Command shouldFilter={false}>
+          <CommandInput
+            placeholder={props.title}
+            value={search}
+            onValueChange={setSearch}
+          />
           <CommandList>
             <CommandEmpty>{t('No results found.')}</CommandEmpty>
             <CommandGroup>
-              {props.options.map((option) => (
+              {rankedOptions.map(({ option, label, score }) => (
                 <FacetedFilterOptionItem
                   key={option.value}
+                  visible={score > 0}
                   option={option}
-                  label={getOptionLabel(option.label)}
+                  label={label}
                   isSelected={selectedValues.has(option.value)}
                   facetCount={facets?.get(option.value)}
                   onSelect={handleOptionSelect}
                 />
               ))}
             </CommandGroup>
-            {selectedValues.size > 0 && (
+            {showClear && (
               <>
                 <CommandSeparator />
                 <CommandGroup>
                   <CommandItem
-                    value={`clear-filters|${clearLabel}`}
-                    keywords={[clearLabel]}
+                    value='clear-filters'
                     onSelect={() => props.column?.setFilterValue(undefined)}
                     className='justify-center text-center'
                   >
@@ -173,6 +198,7 @@ export const DataTableFacetedFilter = React.memo(
 ) as typeof DataTableFacetedFilterInner
 
 type FacetedFilterOptionItemProps = {
+  visible: boolean
   option: FacetedFilterOption
   label: string
   isSelected: boolean
@@ -181,12 +207,10 @@ type FacetedFilterOptionItemProps = {
 }
 
 function FacetedFilterOptionItem(props: FacetedFilterOptionItemProps) {
-  // cmdk keys items by their trimmed value and refreshes stored keywords only
-  // when that value changes. A per-instance id keeps options distinct (even
-  // when labels match or are masked) and stable across reorders without
-  // exposing the raw option value; the label suffix refreshes keywords when
-  // the visible label changes.
+  // Preserve focus across label changes and reorders without exposing a
+  // hidden group name or conflating two options with the same visible label.
   const itemId = React.useId()
+  if (!props.visible) return null
   const OptionIcon = props.option.icon
 
   let iconElement: React.ReactNode = null
@@ -217,8 +241,7 @@ function FacetedFilterOptionItem(props: FacetedFilterOptionItemProps) {
 
   return (
     <CommandItem
-      value={`${itemId}|${props.label}`}
-      keywords={[props.label]}
+      value={itemId}
       onSelect={() => props.onSelect(props.option.value)}
     >
       <div
@@ -239,12 +262,6 @@ function FacetedFilterOptionItem(props: FacetedFilterOptionItemProps) {
     </CommandItem>
   )
 }
-
-// Item values carry an opaque id; search must match the visible label only.
-const filterByVisibleLabel: NonNullable<
-  React.ComponentProps<typeof Command>['filter']
-> = (_value, search, keywords) =>
-  defaultFilter(keywords?.join(' ') ?? '', search, [])
 
 function getNextSelectedValues(
   selectedValues: Set<string>,
